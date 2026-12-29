@@ -1203,7 +1203,9 @@ pub fn render_popup(ctx: &egui::Context, popup: &mut PopupState, icons: &IconSet
         let translation = Vec2::new(c.x * (1.0 - scale), c.y * (1.0 - scale) + offset_y);
         cctx.transform_layer_shapes(layer, TSTransform::new(translation, scale));
 
-        // Input: Esc closes, click ✕ or outside the card closes.
+        // Input: only Esc or the ✕ button closes the popup. Clicks anywhere
+        // else are ignored; otherwise it closes when its display time runs
+        // out (see `PopupState::tick`).
         let pressed_esc = cctx.input(|i| i.key_pressed(egui::Key::Escape));
         let pointer_click = cctx.input(|i| {
             i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten()

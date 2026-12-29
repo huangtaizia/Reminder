@@ -79,8 +79,9 @@ sudo packaging/linux/install.sh target/release/reminder /usr/local
 
 - Reminder list with enable/pause, master toggle, edit and delete.
 - Repeat reminders (interval, fixed time window, weekdays) and one-time reminders.
-- Fullscreen reminder popup with icon, message, live clock, countdown progress,
-  auto-close, Esc/click close and queued reminders.
+- Fullscreen reminder popup with icon, message, live clock, countdown progress
+  and queued reminders. It closes only with Esc, the ✕ button in the popup, or
+  when its display time runs out.
 - System tray icon with show/toggle/quit actions, close-to-tray dialog.
 - Run-on-startup integration (Windows Run key / XDG autostart), dark theme,
   update check modal, cache clear, and a reset action behind a confirmation
