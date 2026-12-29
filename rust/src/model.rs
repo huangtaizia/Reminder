@@ -9,7 +9,7 @@ pub enum FixedRepeat {
     Once,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ReminderSchedule {
     #[serde(rename_all = "camelCase")]
@@ -274,4 +274,76 @@ pub enum UpdateCheckResult {
     Error {
         error: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daily_schedule_needs_no_optional_fields_in_the_file() {
+        let json = r#"{"type":"fixedDaily","hour":8,"minute":30}"#;
+        let schedule: ReminderSchedule = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            schedule,
+            ReminderSchedule::FixedDaily {
+                hour: 8,
+                minute: 30,
+                repeat: None,
+                once_at: None,
+            }
+        );
+        let written = serde_json::to_string(&schedule).unwrap();
+        assert_eq!(written, json, "optional fields stay out of the file");
+    }
+
+    #[test]
+    fn a_missing_enabled_flag_counts_as_enabled() {
+        let json = r##"{"id":"a","createdAt":1,"schedule":{"type":"interval","intervalMs":60000},"config":{"icon":"bolt","color":"#fff","message":"Hi","displayMs":60000}}"##;
+        let reminder: Reminder = serde_json::from_str(json).unwrap();
+        assert!(reminder.enabled);
+    }
+
+    #[test]
+    fn the_windows_installer_is_only_offered_on_windows() {
+        let mut manifest = UpdateManifest::default();
+        manifest.windows = Some(WindowsAssets {
+            portable_exe: Some(PortableExeAsset {
+                url: "https://example.com/Reminder.exe".to_string(),
+                sha256: None,
+            }),
+        });
+        if cfg!(windows) {
+            assert_eq!(
+                manifest.download_url().as_deref(),
+                Some("https://example.com/Reminder.exe")
+            );
+        } else {
+            // A Linux user can not run a Windows .exe; only the release
+            // page is offered there.
+            assert_eq!(manifest.download_url(), None);
+        }
+    }
+
+    #[test]
+    fn blank_release_links_are_ignored() {
+        let mut manifest = UpdateManifest::default();
+        manifest.release_url = Some("   ".to_string());
+        assert_eq!(manifest.release_url(), None);
+        manifest.release_url = Some(" https://example.com/release ".to_string());
+        assert_eq!(
+            manifest.release_url().as_deref(),
+            Some("https://example.com/release")
+        );
+    }
+
+    #[test]
+    fn release_notes_prefer_the_line_list_and_drop_blank_lines() {
+        let mut manifest = UpdateManifest::default();
+        assert!(manifest.note_lines().is_empty());
+        manifest.notes = Some("  first \n\n second\n".to_string());
+        assert_eq!(manifest.note_lines(), ["first", "second"]);
+        manifest.notes_lines = Some(vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(manifest.note_lines(), ["a", "b"]);
+    }
 }

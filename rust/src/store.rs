@@ -5,8 +5,19 @@ use std::path::{Path, PathBuf};
 /// Electron-compatible application data directory.
 /// Windows: `%APPDATA%\Reminder`. Linux: `$XDG_CONFIG_HOME/Reminder`
 /// (usually `~/.config/Reminder`).
-#[cfg(windows)]
+///
+/// Unit tests replace it with a private directory for their own thread,
+/// so they never read or write the user's state file.
 pub fn user_data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = test_user_data_dir() {
+        return dir;
+    }
+    platform_user_data_dir()
+}
+
+#[cfg(windows)]
+fn platform_user_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -14,7 +25,7 @@ pub fn user_data_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-pub fn user_data_dir() -> PathBuf {
+fn platform_user_data_dir() -> PathBuf {
     let base = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
         let p = PathBuf::from(xdg);
         if p.is_absolute() {
@@ -37,8 +48,26 @@ fn home_config_dir() -> PathBuf {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn user_data_dir() -> PathBuf {
+fn platform_user_data_dir() -> PathBuf {
     PathBuf::from(".").join("Reminder")
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_USER_DATA_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Points the store at `dir` for the current thread (`None` restores the
+/// platform directory).
+#[cfg(test)]
+pub(crate) fn test_set_user_data_dir(dir: Option<PathBuf>) {
+    TEST_USER_DATA_DIR.with(|slot| *slot.borrow_mut() = dir);
+}
+
+#[cfg(test)]
+fn test_user_data_dir() -> Option<PathBuf> {
+    TEST_USER_DATA_DIR.with(|slot| slot.borrow().clone())
 }
 
 pub fn data_dir() -> PathBuf {
@@ -154,4 +183,332 @@ pub fn reset_all() -> PersistedState {
     let next = PersistedState::default();
     write_state(&next);
     next
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AppSettings, FixedRepeat, ReminderConfig, ReminderSchedule};
+
+    /// Points the store at a private directory for the current test thread
+    /// and removes it afterwards.
+    struct Sandbox(PathBuf);
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            test_set_user_data_dir(None);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sandbox() -> Sandbox {
+        let dir = std::env::temp_dir().join(format!(
+            "reminder-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        test_set_user_data_dir(Some(dir.clone()));
+        Sandbox(dir)
+    }
+
+    fn state_json() -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(state_path()).expect("state file")).expect("json")
+    }
+
+    fn value(state: &PersistedState) -> serde_json::Value {
+        serde_json::to_value(state).unwrap()
+    }
+
+    fn reminder(id: &str, schedule: ReminderSchedule) -> Reminder {
+        Reminder {
+            id: id.to_string(),
+            created_at: 1_700_000_000_000,
+            enabled: true,
+            schedule,
+            config: ReminderConfig {
+                icon: "bolt".to_string(),
+                color: "#7c5cff".to_string(),
+                message: format!("message {id}"),
+                display_ms: 60_000,
+            },
+        }
+    }
+
+    fn ids(state: &PersistedState) -> Vec<&str> {
+        state.reminders.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_saved_state_keeps_the_field_names_the_electron_build_reads() {
+        let _s = sandbox();
+        let state = PersistedState {
+            version: 1,
+            settings: AppSettings {
+                dark_mode: true,
+                run_on_startup: true,
+                start_minimized: true,
+                master_enabled: true,
+                last_version: Some("2.0.0".to_string()),
+            },
+            reminders: vec![
+                reminder(
+                    "interval",
+                    ReminderSchedule::Interval {
+                        interval_ms: 3_600_000,
+                    },
+                ),
+                reminder(
+                    "once",
+                    ReminderSchedule::FixedDaily {
+                        hour: 9,
+                        minute: 30,
+                        repeat: Some(FixedRepeat::Once),
+                        once_at: Some(1_800_000_000_000),
+                    },
+                ),
+                reminder(
+                    "windowed",
+                    ReminderSchedule::WindowedInterval {
+                        interval_ms: 1_800_000,
+                        start_hour: 8,
+                        start_minute: 30,
+                        end_hour: 17,
+                        end_minute: 0,
+                        weekdays: vec![1, 3, 5],
+                        repeat: false,
+                        once_at: None,
+                    },
+                ),
+            ],
+        };
+        write_state(&state);
+        let json = state_json();
+
+        assert_eq!(json["version"], 1);
+        assert_eq!(
+            json["reminders"][0]["schedule"],
+            serde_json::json!({ "type": "interval", "intervalMs": 3_600_000 })
+        );
+        assert_eq!(
+            json["reminders"][1]["schedule"],
+            serde_json::json!({
+                "type": "fixedDaily", "hour": 9, "minute": 30,
+                "repeat": "once", "onceAt": 1_800_000_000_000_i64
+            })
+        );
+        assert_eq!(
+            json["reminders"][2]["schedule"],
+            serde_json::json!({
+                "type": "windowedInterval", "intervalMs": 1_800_000,
+                "startHour": 8, "startMinute": 30, "endHour": 17, "endMinute": 0,
+                "weekdays": [1, 3, 5], "repeat": false
+            })
+        );
+        assert_eq!(
+            json["reminders"][0]["config"],
+            serde_json::json!({
+                "icon": "bolt", "color": "#7c5cff", "message": "message interval",
+                "displayMs": 60_000
+            })
+        );
+        assert_eq!(json["reminders"][0]["createdAt"], 1_700_000_000_000_i64);
+        assert_eq!(json["reminders"][0]["enabled"], true);
+        assert_eq!(
+            json["settings"],
+            serde_json::json!({
+                "darkMode": true, "runOnStartup": true, "startMinimized": true,
+                "masterEnabled": true, "lastVersion": "2.0.0"
+            })
+        );
+        // Rust-side names never reach the file.
+        let raw = fs::read_to_string(state_path()).unwrap();
+        for name in ["once_at", "interval_ms", "display_ms", "created_at", "run_on_startup"] {
+            assert!(!raw.contains(name), "{name} is written to the file");
+        }
+
+        // Reading it back gives the same state.
+        assert_eq!(value(&read_state()), value(&state));
+    }
+
+    #[test]
+    fn empty_optional_fields_are_left_out_of_the_file() {
+        let _s = sandbox();
+        let state = PersistedState {
+            version: 1,
+            settings: AppSettings::default(),
+            reminders: vec![reminder(
+                "daily",
+                ReminderSchedule::FixedDaily {
+                    hour: 7,
+                    minute: 0,
+                    repeat: None,
+                    once_at: None,
+                },
+            )],
+        };
+        write_state(&state);
+        let json = state_json();
+        assert_eq!(
+            json["reminders"][0]["schedule"],
+            serde_json::json!({ "type": "fixedDaily", "hour": 7, "minute": 0 })
+        );
+        assert!(json["settings"].get("lastVersion").is_none());
+    }
+
+    #[test]
+    fn a_state_written_by_the_electron_build_loads() {
+        let _s = sandbox();
+        let raw = r##"{
+            "version": 1,
+            "settings": { "darkMode": true, "masterEnabled": true },
+            "reminders": [
+                {
+                    "id": "no-repeat", "createdAt": 1700000000000,
+                    "schedule": { "type": "fixedDaily", "hour": 8, "minute": 15 },
+                    "config": { "icon": "bolt", "color": "#ffffff", "message": "Uống nước", "displayMs": 60000 }
+                },
+                {
+                    "id": "off", "createdAt": 1700000000000, "enabled": false,
+                    "schedule": { "type": "windowedInterval", "intervalMs": 3600000, "startHour": 9,
+                        "startMinute": 0, "endHour": 17, "endMinute": 0, "repeat": true },
+                    "config": { "icon": "bell", "color": "#ffffff", "message": "Nghỉ mắt", "displayMs": 120000 }
+                }
+            ]
+        }"##;
+        fs::write(state_path(), raw).unwrap();
+
+        let state = read_state();
+        assert_eq!(ids(&state), ["no-repeat", "off"]);
+        assert!(state.reminders[0].enabled, "enabled defaults to true");
+        assert!(!state.reminders[1].enabled);
+        assert_eq!(
+            state.reminders[0].schedule,
+            ReminderSchedule::FixedDaily {
+                hour: 8,
+                minute: 15,
+                repeat: None,
+                once_at: None
+            }
+        );
+        assert_eq!(state.reminders[0].config.message, "Uống nước");
+        assert!(state.settings.dark_mode && state.settings.master_enabled);
+        assert!(!state.settings.run_on_startup);
+    }
+
+    #[test]
+    fn a_damaged_or_unknown_state_file_falls_back_to_defaults() {
+        let _s = sandbox();
+        for raw in [
+            "",
+            "not json",
+            r#"{ "version": 2, "settings": {}, "reminders": [] }"#,
+            r#"{ "version": 1, "settings": { "darkMode": "yes" }, "reminders": [] }"#,
+            r#"{ "version": 1, "reminders": [{ "id": 5 }] }"#,
+        ] {
+            fs::write(state_path(), raw).unwrap();
+            assert_eq!(
+                value(&read_state()),
+                value(&PersistedState::default()),
+                "file: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_adds_new_reminders_in_front_and_updates_in_place() {
+        let _s = sandbox();
+        let base = PersistedState {
+            version: 1,
+            settings: AppSettings::default(),
+            reminders: vec![reminder(
+                "old",
+                ReminderSchedule::Interval {
+                    interval_ms: 60_000,
+                },
+            )],
+        };
+        write_state(&base);
+
+        let state = upsert_reminder(&reminder(
+            "new",
+            ReminderSchedule::Interval {
+                interval_ms: 120_000,
+            },
+        ));
+        assert_eq!(ids(&state), ["new", "old"]);
+        assert_eq!(ids(&read_state()), ["new", "old"]);
+
+        let mut edited = reminder(
+            "old",
+            ReminderSchedule::Interval {
+                interval_ms: 90_000,
+            },
+        );
+        edited.enabled = false;
+        let state = upsert_reminder(&edited);
+        assert_eq!(ids(&state), ["new", "old"]);
+        assert!(!state.reminders[1].enabled);
+        assert_eq!(
+            state.reminders[1].schedule,
+            ReminderSchedule::Interval {
+                interval_ms: 90_000
+            }
+        );
+
+        let state = delete_reminder("new");
+        assert_eq!(ids(&state), ["old"]);
+        assert_eq!(ids(&read_state()), ["old"]);
+    }
+
+    #[test]
+    fn a_settings_patch_changes_only_the_fields_it_names() {
+        let _s = sandbox();
+        write_state(&PersistedState {
+            version: 1,
+            settings: AppSettings {
+                dark_mode: false,
+                ..AppSettings::default()
+            },
+            reminders: vec![],
+        });
+
+        let state = set_settings(&SettingsPatch {
+            master_enabled: Some(true),
+            last_version: Some("2.0.0".to_string()),
+            ..SettingsPatch::default()
+        });
+        assert!(!state.settings.dark_mode, "not in the patch, kept");
+        assert!(state.settings.master_enabled);
+        assert_eq!(state.settings.last_version.as_deref(), Some("2.0.0"));
+        assert!(!state.settings.run_on_startup);
+        assert_eq!(value(&read_state()), value(&state));
+    }
+
+    #[test]
+    fn reset_clears_reminders_and_settings() {
+        let _s = sandbox();
+        write_state(&PersistedState {
+            version: 1,
+            settings: AppSettings {
+                run_on_startup: true,
+                start_minimized: true,
+                master_enabled: true,
+                last_version: Some("2.0.0".to_string()),
+                ..AppSettings::default()
+            },
+            reminders: vec![reminder(
+                "x",
+                ReminderSchedule::Interval {
+                    interval_ms: 60_000,
+                },
+            )],
+        });
+
+        let state = reset_all();
+        assert!(state.reminders.is_empty());
+        assert!(state.settings.last_version.is_none());
+        assert!(!state.settings.run_on_startup);
+        assert!(!state.settings.master_enabled);
+        assert_eq!(value(&read_state()), value(&PersistedState::default()));
+    }
 }
