@@ -54,10 +54,20 @@ sudo packaging/linux/install.sh target/release/reminder /usr/local
     while the mouse can still move across all monitors. Close it with Esc or ✕.
     A compositor is needed for the dimmed backdrop; without one the backdrop is
     plain black.
-  - **Wayland session:** the popup is a plain borderless always-on-top window;
-    the compositor does not allow apps to block Alt+Tab or clicks elsewhere.
-  - Verified so far only on a headless X server (openbox, metacity, xfwm4); see
-    `PLAN_LINUX.md` for what is still unverified.
+  - **Wayland session:** the popup is a plain borderless always-on-top window,
+    shown by a second `reminder` process that the app starts for each popup
+    and that exits when the popup closes (a compositor may stop delivering
+    frames to a window that is covered or minimized, so the popup cannot be
+    painted from the main window's process). It closes with Esc, ✕ or its
+    display time as usual, but the compositor does not allow apps to block
+    Alt+Tab or clicks elsewhere. Wayland does not let an app hide its window
+    or restore a minimized one, so "Chạy dưới khay hệ thống" and a minimized
+    start only minimize the window; bring it back through the compositor's
+    own task switcher (taskbar, overview, Alt+Tab), as the tray menu cannot
+    restore it.
+  - Verified so far only on headless servers: X11 with openbox, metacity and
+    xfwm4, and Wayland with weston; see `PLAN_LINUX.md` for what is still
+    unverified.
 - Updates: the Linux build never offers the Windows portable `.exe`. The
   version check (click the version in the sidebar, or "Kiểm tra cập nhật")
   still reports a newer release, and the dialog then links to the release page

@@ -6,6 +6,8 @@ mod editor;
 mod icons;
 mod model;
 mod popup;
+#[cfg(target_os = "linux")]
+mod popup_host;
 mod scheduler;
 mod store;
 mod theme;
@@ -43,7 +45,7 @@ fn init_transparent_window_class(cc: &eframe::CreationContext<'_>) {
 #[cfg(not(windows))]
 fn init_transparent_window_class(_cc: &eframe::CreationContext<'_>) {}
 
-fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+pub(crate) fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     // Windows: DirectX 12 with a DirectComposition presentation surface so
     // transparent viewports (the reminder popup) keep their alpha channel.
@@ -73,6 +75,13 @@ fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
 }
 
 fn main() -> eframe::Result {
+    // Wayland shows the popup in a helper process (see `popup_host`): this
+    // process only shows that popup and never touches the app data.
+    #[cfg(target_os = "linux")]
+    if let Some(job_path) = popup_host::worker_job_path() {
+        return popup_host::run_worker(&job_path);
+    }
+
     let state = store::read_state();
     let force_minimized = autostart::has_arg("--minimized");
     let launched_by_autostart = if autostart::has_arg("--autostart") {

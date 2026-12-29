@@ -5,7 +5,7 @@ use crate::model::{
     AppSettings, PersistedState, Reminder, ReminderConfig, SettingsPatch, UpdateCheckResult,
     UpdateManifest,
 };
-use crate::popup::{self, PopupState};
+use crate::popup::{self, PopupState, SharedPopup};
 use crate::scheduler::{now_ms, Scheduler};
 use crate::store;
 use crate::theme::{self, ACCENT, ACCENT_BLUE, BG, DANGER_SOFT, DIVIDER, GREEN, NAV_ACTIVE, NEXT_BLUE, TEXT, TEXT_MUTED, TEXT_SUB, TEXT_SUB2, TOGGLE_OFF};
@@ -79,7 +79,7 @@ pub struct ReminderApp {
     update_rx: Option<Receiver<(UpdateCheckResult, bool)>>,
     auto_update_rx: Option<Receiver<(UpdateCheckResult, bool)>>,
     update_badge: bool,
-    icons: IconSet,
+    icons: Arc<IconSet>,
     started_at: Instant,
     version_saved: bool,
     autostart_synced: bool,
@@ -89,8 +89,17 @@ pub struct ReminderApp {
     /// Whether a tray icon can be shown and clicked this session (see
     /// `crate::tray_support`). When false the window is never hidden to tray.
     tray_available: bool,
-    popup: PopupState,
+    /// Shared with the popup window (see `popup::render_popup`) or the
+    /// popup helper process (`popup_host`, Wayland).
+    popup: SharedPopup,
+    /// Wayland only: shows the popup in a helper process, because the main
+    /// window may get no frame while the popup is up.
+    #[cfg(target_os = "linux")]
+    popup_host: Option<crate::popup_host::PopupHost>,
     root_visible: bool,
+    /// Wayland only: the window could not be hidden at start (it cannot be
+    /// hidden there), so it is minimized once it has been mapped.
+    minimize_when_mapped: bool,
     quitting: bool,
     popup_viewport_alive: bool,
     cache_message: String,
@@ -121,16 +130,27 @@ pub fn load_window_icon() -> Arc<egui::IconData> {
     load_window_icon_impl()
 }
 
+/// Background of every window of the app, the popup helper's included.
+pub(crate) fn clear_color() -> [f32; 4] {
+    [
+        BG.r() as f32 / 255.0,
+        BG.g() as f32 / 255.0,
+        BG.b() as f32 / 255.0,
+        1.0,
+    ]
+}
+
 impl ReminderApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, tray_available: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        if start_hidden {
+        let wayland = popup::is_wayland();
+        if start_hidden && !wayland {
             // eframe force-shows the root window after the first painted frame, so
             // explicitly hide it once more for --minimized / minimized autostart.
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
-        let icons = IconSet::new(&cc.egui_ctx);
+        let icons = Arc::new(IconSet::new(&cc.egui_ctx));
         let mut state = store::read_state();
         let mut scheduler = Scheduler::new();
         scheduler.reschedule_all(&mut state);
@@ -174,8 +194,14 @@ impl ReminderApp {
             auto_update_started: false,
             tray: None,
             tray_available,
-            popup: PopupState::default(),
-            root_visible: !start_hidden,
+            popup: SharedPopup::default(),
+            #[cfg(target_os = "linux")]
+            popup_host: popup::runs_in_helper()
+                .then(crate::popup_host::PopupHost::new),
+            // On Wayland the window is only ever minimized, so it keeps
+            // painting its content (see `hide_main_window`).
+            root_visible: !start_hidden || wayland,
+            minimize_when_mapped: start_hidden && wayland,
             quitting: false,
             popup_viewport_alive: false,
             cache_message: String::new(),
@@ -253,15 +279,38 @@ impl ReminderApp {
         }
     }
 
+    /// Lock the popup state. The lock is only held for single calls: the popup
+    /// window (Linux) holds the other side while painting one of its frames.
+    fn popup_lock(&self) -> std::sync::MutexGuard<'_, PopupState> {
+        self.popup.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn show_main_window(&mut self, ctx: &Context) {
-        if self.popup.is_active() {
+        if self.popup_lock().is_active() {
             return;
         }
         self.root_visible = true;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        if !popup::is_wayland() {
+            // winit ignores it on Wayland (with a warning).
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         ctx.request_repaint();
+    }
+
+    /// Takes the window off the screen while the app stays in the tray.
+    fn hide_main_window(&mut self, ctx: &Context) {
+        if popup::is_wayland() {
+            // A Wayland window cannot be hidden, and the app cannot bring a
+            // minimized one back (winit), so the window is only minimized and
+            // keeps its content: the compositor's own task switcher is the way
+            // back to it.
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            return;
+        }
+        self.root_visible = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
     fn create_tray(&mut self) {
@@ -346,6 +395,11 @@ impl ReminderApp {
 
     fn startup_tasks(&mut self, ctx: &Context) {
         let elapsed = self.started_at.elapsed().as_millis();
+
+        if self.minimize_when_mapped && elapsed >= 500 {
+            self.minimize_when_mapped = false;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
 
         if !self.version_saved && elapsed >= 500 {
             self.version_saved = true;
@@ -451,7 +505,7 @@ impl ReminderApp {
                     self.run_update_check_flow();
                 }
                 Action::PreviewPopup(config) => {
-                    self.popup.preview(config, now_ms());
+                    self.popup_lock().preview(config, now_ms());
                 }
                 Action::SaveReminder => {
                     if !self.form.can_save() {
@@ -523,8 +577,7 @@ impl ReminderApp {
                 Action::CloseToTray => {
                     self.close_dialog = false;
                     if self.tray_available {
-                        self.root_visible = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        self.hide_main_window(ctx);
                     } else {
                         // Without a tray icon there would be no way back.
                         self.quitting = true;
@@ -563,15 +616,14 @@ impl ReminderApp {
 impl eframe::App for ReminderApp {
     fn on_exit(&mut self) {
         popup::unlock_cursor();
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &mut self.popup_host {
+            host.stop();
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [
-            BG.r() as f32 / 255.0,
-            BG.g() as f32 / 255.0,
-            BG.b() as f32 / 255.0,
-            1.0,
-        ]
+        clear_color()
     }
 
     fn logic(&mut self, ctx: &Context, _frame: &mut Frame) {
@@ -583,9 +635,15 @@ impl eframe::App for ReminderApp {
         let now = now_ms();
         let due = self.scheduler.tick(&mut self.state, now);
         for r in due {
-            self.popup.show(r, now);
+            self.popup_lock().show(r, now);
         }
-        self.popup.tick(now);
+        self.popup_lock().tick(now);
+
+        // Wayland: the popup is shown by a helper process.
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &mut self.popup_host {
+            host.sync(&self.popup);
+        }
 
         // OS close request (Alt+F4 etc.): intercept and show the close dialog.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
@@ -599,7 +657,7 @@ impl eframe::App for ReminderApp {
         }
 
         // Popup lifecycle: keep a full pass running while the popup (or its cleanup pass) is active.
-        if self.popup.is_active() || self.popup_viewport_alive {
+        if self.popup_lock().is_active() || self.popup_viewport_alive {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
@@ -609,7 +667,7 @@ impl eframe::App for ReminderApp {
         if let Some(due_ms) = self.scheduler.next_due_ms() {
             next_wake = next_wake.min(due_ms);
         }
-        if let Some(deadline) = self.popup.next_deadline_ms() {
+        if let Some(deadline) = self.popup_lock().next_deadline_ms() {
             next_wake = next_wake.min(deadline);
         }
         let delay = (next_wake - now).max(10) as u64;
@@ -619,6 +677,7 @@ impl eframe::App for ReminderApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut Frame) {
         let ctx = ui.ctx().clone();
         let screen = ctx.content_rect();
+
 
         // Escape closes the top-most modal (update, then the reset
         // confirmation, then the close dialog).
@@ -632,11 +691,11 @@ impl eframe::App for ReminderApp {
             }
         }
 
-        if self.popup.is_active() || self.popup_viewport_alive {
+        if self.popup_lock().is_active() || self.popup_viewport_alive {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
 
-        let rendered_popup = self.popup.is_active();
+        let rendered_popup = self.popup_lock().is_active();
 
         if self.root_visible {
             let modal_open = self.close_dialog || self.update_open || self.reset_confirm;
@@ -675,7 +734,7 @@ impl eframe::App for ReminderApp {
 
             self.apply_actions(&ctx, actions);
 
-            if self.popup.is_active() {
+            if self.popup_lock().is_active() {
                 ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
             }
 
@@ -702,11 +761,13 @@ impl eframe::App for ReminderApp {
             }
         }
 
-        if rendered_popup {
-            popup::render_popup(&ctx, &mut self.popup, &self.icons, Some(self.icon_data.clone()));
-            self.popup_viewport_alive = true;
-        } else {
-            self.popup_viewport_alive = false;
+        // Registers the popup viewport while a popup is active; not
+        // registering it lets egui destroy the window.
+        self.popup_viewport_alive = rendered_popup;
+        if rendered_popup && !popup::runs_in_helper() {
+            popup::render_popup(&ctx, &self.popup, &self.icons, Some(self.icon_data.clone()));
+        } else if popup::after_popup() {
+            ctx.request_repaint();
         }
     }
 }
