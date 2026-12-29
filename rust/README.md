@@ -83,4 +83,5 @@ sudo packaging/linux/install.sh target/release/reminder /usr/local
   auto-close, Esc/click close and queued reminders.
 - System tray icon with show/toggle/quit actions, close-to-tray dialog.
 - Run-on-startup integration (Windows Run key / XDG autostart), dark theme,
-  update check modal, cache clear and reset actions.
+  update check modal, cache clear, and a reset action behind a confirmation
+  dialog.

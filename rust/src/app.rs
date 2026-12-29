@@ -53,7 +53,10 @@ enum Action {
     SettingStartMinimized(bool),
     CheckUpdates,
     ClearCache,
-    ResetAll,
+    /// Opens the confirmation dialog; the reset itself is `ResetConfirm`.
+    ResetAsk,
+    ResetCancel,
+    ResetConfirm,
     UpdateClose,
     UpdateRecheck,
     UpdateOpenUrl(String),
@@ -69,6 +72,7 @@ pub struct ReminderApp {
     editing: Option<Reminder>,
     form: EditorForm,
     close_dialog: bool,
+    reset_confirm: bool,
     update_open: bool,
     update_checking: bool,
     update_result: Option<UpdateCheckResult>,
@@ -155,6 +159,7 @@ impl ReminderApp {
             editing: None,
             form: EditorForm::new(),
             close_dialog: false,
+            reset_confirm: false,
             update_open: false,
             update_checking: false,
             update_result: None,
@@ -484,11 +489,19 @@ impl ReminderApp {
                 Action::ClearCache => {
                     self.clear_cache();
                 }
-                Action::ResetAll => {
+                Action::ResetAsk => {
+                    // The reset cannot be undone: ask first.
+                    self.reset_confirm = true;
+                }
+                Action::ResetCancel => {
+                    self.reset_confirm = false;
+                }
+                Action::ResetConfirm => {
+                    self.reset_confirm = false;
                     let autostart_was_on = self.state.settings.run_on_startup;
                     self.state = store::reset_all();
                     self.scheduler.reschedule_all(&mut self.state);
-                    self.cache_message.clear();
+                    self.cache_message = "Đã đặt lại tất cả về mặc định.".to_string();
                     if autostart_was_on {
                         let _ = autostart::set_autostart_enabled(false, false);
                     }
@@ -607,10 +620,13 @@ impl eframe::App for ReminderApp {
         let ctx = ui.ctx().clone();
         let screen = ctx.content_rect();
 
-        // Escape closes the top-most modal (update first, then close dialog).
+        // Escape closes the top-most modal (update, then the reset
+        // confirmation, then the close dialog).
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.update_open {
                 self.update_open = false;
+            } else if self.reset_confirm {
+                self.reset_confirm = false;
             } else if self.close_dialog {
                 self.close_dialog = false;
             }
@@ -623,7 +639,7 @@ impl eframe::App for ReminderApp {
         let rendered_popup = self.popup.is_active();
 
         if self.root_visible {
-            let modal_open = self.close_dialog || self.update_open;
+            let modal_open = self.close_dialog || self.update_open || self.reset_confirm;
             let enabled = !modal_open;
             let p = ui.painter().clone();
             p.rect_filled(screen, 0.0, BG);
@@ -677,6 +693,11 @@ impl eframe::App for ReminderApp {
                     self.update_result.as_ref(),
                     &mut modal_actions,
                 );
+                self.apply_actions(&ctx, modal_actions);
+            }
+            if self.reset_confirm {
+                let mut modal_actions = Vec::new();
+                render_reset_dialog(&ctx, screen, &mut modal_actions);
                 self.apply_actions(&ctx, modal_actions);
             }
         }
@@ -3071,6 +3092,37 @@ fn draw_danger_outline_button(
     enabled && r.clicked()
 }
 
+/// Solid destructive button for the one place where the destructive action
+/// is the point of the control: confirming it in a dialog.
+fn draw_danger_button(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    salt: impl Hash + std::fmt::Debug,
+) -> bool {
+    let ctx = ui.ctx();
+    let p = ui.painter().clone();
+    let hov = ctx.pointer_hover_pos().map(|q| rect.contains(q)).unwrap_or(false);
+    let bg = if hov {
+        Color32::from_rgb(0xfd, 0x2d, 0x2d)
+    } else {
+        Color32::from_rgba_unmultiplied(0xec, 0x5a, 0x4a, 0xef)
+    };
+    p.rect_filled(rect, theme::cr(10.0), bg);
+    theme::text_al(
+        &p,
+        rect.center(),
+        label,
+        14.0,
+        theme::semibold(),
+        Color32::from_rgb(0xf0, 0xf0, 0xf0),
+        Align2::CENTER_CENTER,
+    );
+    let r = interactive(ui, rect, salt, Sense::click());
+    cursor_if(ctx, hov, true);
+    r.clicked()
+}
+
 fn draw_setting_row_bg(p: &Painter, row: Rect) {
     p.rect_filled(row, theme::cr(16.0), theme::rgba(255, 255, 255, 8));
     p.rect_stroke(
@@ -3308,7 +3360,7 @@ fn render_settings(
                 enabled,
                 "reset_all_btn",
             ) {
-                actions.push(Action::ResetAll);
+                actions.push(Action::ResetAsk);
             }
             if !cache_message.is_empty() {
                 let g = layout_sp(
@@ -3509,6 +3561,103 @@ fn render_close_dialog(ctx: &Context, screen: Rect, icons: &IconSet, tray_availa
 
         if backdrop.clicked() && !ptr.map(|q| card.contains(q)).unwrap_or(false) {
             actions.push(Action::CloseCancel);
+        }
+    });
+}
+
+/// Asks before "Đặt lại tất cả": the reset wipes every reminder and setting
+/// and cannot be undone. Same card, backdrop and button row as the other
+/// dialogs; the confirm button is the only solid red control in the app.
+fn render_reset_dialog(ctx: &Context, screen: Rect, actions: &mut Vec<Action>) {
+    let p0 = Painter::new(ctx.clone(), LayerId::new(Order::Foreground, Id::unique("reset_dialog_premeasure")), screen);
+    let card_w = 440.0_f32.min(screen.width() - 32.0);
+    let inner_w = (card_w - 56.0).max(60.0);
+
+    let title_g = layout_sp(
+        &p0,
+        "Đặt lại tất cả?",
+        18.0,
+        theme::bold(),
+        TEXT,
+        0.0,
+        Some(24.0),
+        inner_w,
+        1,
+    );
+    let sub_g = layout_sp(
+        &p0,
+        "Toàn bộ nhắc nhở và cài đặt sẽ bị xóa và đưa về mặc định. Thao tác này không thể hoàn tác.",
+        14.0,
+        theme::regular(),
+        theme::rgba(173, 198, 255, 128),
+        0.0,
+        Some(21.0),
+        inner_w,
+        usize::MAX,
+    );
+    let header_h = title_g.size().y + 6.0 + sub_g.size().y;
+    let card_h = 32.0 + header_h + 20.0 + 1.0 + 20.0 + 40.0 + 24.0;
+    let card = Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h));
+
+    let area = egui::Area::new(Id::unique("reset_dialog_area"))
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .constrain(false);
+    area.show(ctx, |ui| {
+        let (_, backdrop) = ui.allocate_exact_size(screen.size(), Sense::click());
+        let p = ui.painter().clone();
+        let ptr = ctx.pointer_hover_pos();
+        p.rect_filled(screen, 0.0, theme::rgba(0, 0, 0, 184));
+        theme::box_shadow(&p, card, 18.0, Vec2::new(0.0, 32.0), 80.0, 0.0, theme::rgba(0, 0, 0, 153));
+        p.rect_filled(card, theme::cr(18.0), Color32::from_rgb(0x13, 0x1b, 0x2e));
+        p.rect_stroke(
+            card,
+            theme::cr(18.0),
+            Stroke::new(1.0, theme::rgba(173, 198, 255, 31)),
+            egui::StrokeKind::Inside,
+        );
+
+        let x = card.left() + 28.0;
+        let mut y = card.top() + 32.0;
+        p.galley(Pos2::new(x, y), title_g.clone(), TEXT);
+        y += title_g.size().y + 6.0;
+        p.galley(Pos2::new(x, y), sub_g.clone(), theme::rgba(173, 198, 255, 128));
+        y += sub_g.size().y + 20.0;
+        p.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, 1.0)), 0.0, theme::rgba(173, 198, 255, 20));
+        y += 1.0 + 20.0;
+
+        // Cancel (outlined, like "Huỷ" in the close dialog) / confirm (solid red).
+        let bw = (inner_w - 10.0) / 2.0;
+        let cancel = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, 40.0));
+        let hc = ptr.map(|q| cancel.contains(q)).unwrap_or(false);
+        p.rect_stroke(
+            cancel,
+            theme::cr(10.0),
+            Stroke::new(1.0, if hc { theme::rgba(173, 198, 255, 64) } else { theme::rgba(173, 198, 255, 31) }),
+            egui::StrokeKind::Inside,
+        );
+        theme::text_al(
+            &p,
+            cancel.center(),
+            "Huỷ",
+            14.0,
+            theme::regular(),
+            if hc { theme::rgba(173, 198, 255, 179) } else { theme::rgba(173, 198, 255, 102) },
+            Align2::CENTER_CENTER,
+        );
+        let rc = ui.interact(cancel, Id::unique("reset_cancel_btn"), Sense::click());
+        cursor_if(ctx, hc, true);
+        if rc.clicked() {
+            actions.push(Action::ResetCancel);
+        }
+
+        let confirm = Rect::from_min_size(Pos2::new(x + bw + 10.0, y), Vec2::new(bw, 40.0));
+        if draw_danger_button(ui, confirm, "Đặt lại tất cả", "reset_confirm_btn") {
+            actions.push(Action::ResetConfirm);
+        }
+
+        if backdrop.clicked() && !ptr.map(|q| card.contains(q)).unwrap_or(false) {
+            actions.push(Action::ResetCancel);
         }
     });
 }
