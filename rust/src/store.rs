@@ -2,12 +2,43 @@ use crate::model::{PersistedState, Reminder, SettingsPatch};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `%APPDATA%\Reminder` (same as Electron's `userData`).
+/// Electron-compatible application data directory.
+/// Windows: `%APPDATA%\Reminder`. Linux: `$XDG_CONFIG_HOME/Reminder`
+/// (usually `~/.config/Reminder`).
+#[cfg(windows)]
 pub fn user_data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("Reminder")
+}
+
+#[cfg(target_os = "linux")]
+pub fn user_data_dir() -> PathBuf {
+    let base = if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            p
+        } else {
+            home_config_dir()
+        }
+    } else {
+        home_config_dir()
+    };
+    base.join("Reminder")
+}
+
+#[cfg(target_os = "linux")]
+fn home_config_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".config"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn user_data_dir() -> PathBuf {
+    PathBuf::from(".").join("Reminder")
 }
 
 pub fn data_dir() -> PathBuf {

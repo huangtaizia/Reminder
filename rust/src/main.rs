@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod autostart;
@@ -12,13 +12,14 @@ mod theme;
 mod updater;
 
 use eframe::egui;
-use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 
 /// winit registers its window class without a background brush. With DWM
 /// blur-behind (used for transparent windows), the GDI-painted background of
 /// the redirection surface is composited as-is; making it black lets the
 /// transparent popup show the desktop/other windows behind it.
+#[cfg(windows)]
 fn init_transparent_window_class(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
     let Ok(handle) = cc.window_handle() else {
         return;
     };
@@ -31,6 +32,38 @@ fn init_transparent_window_class(cc: &eframe::CreationContext<'_>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetClassLongPtrW, GCLP_HBRBACKGROUND};
         let brush = GetStockObject(BLACK_BRUSH);
         SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+    }
+}
+
+#[cfg(not(windows))]
+fn init_transparent_window_class(_cc: &eframe::CreationContext<'_>) {}
+
+fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    // Windows: DirectX 12 with a DirectComposition presentation surface so
+    // transparent viewports (the reminder popup) keep their alpha channel.
+    #[cfg(windows)]
+    {
+        wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        wgpu_setup
+            .instance_descriptor
+            .backend_options
+            .dx12
+            .presentation_system = eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
+    // Linux: Vulkan first, OpenGL/EGL as the fallback.
+    #[cfg(not(windows))]
+    {
+        wgpu_setup.instance_descriptor.backends =
+            eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
+    }
+    eframe::NativeOptions {
+        viewport,
+        wgpu_options: eframe::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -60,24 +93,7 @@ fn main() -> eframe::Result {
         .with_visible(!should_start_hidden)
         .with_icon(icon);
 
-    // Use DirectX 12 with a DirectComposition presentation surface so
-    // transparent viewports (the reminder popup) keep their alpha channel.
-    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-    wgpu_setup
-        .instance_descriptor
-        .backend_options
-        .dx12
-        .presentation_system = eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
-
-    let options = eframe::NativeOptions {
-        viewport,
-        wgpu_options: eframe::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let options = native_options(viewport);
 
     eframe::run_native(
         "Reminder",

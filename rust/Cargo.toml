@@ -1,7 +1,7 @@
 [package]
 name = "reminder"
 version = "2.0.0"
-description = "Reminder for Windows (Rust rewrite)"
+description = "Reminder for Windows and Linux (Rust rewrite)"
 edition = "2021"
 authors = ["Hồ Việt Hoàng"]
 
@@ -11,16 +11,18 @@ egui = "0.38"
 resvg = "0.51"
 usvg = "0.51"
 tiny-skia = "0.12"
-tray-icon = "0.29"
+tray-icon = { version = "0.29", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["clock", "std", "serde"] }
 uuid = { version = "1", features = ["v4"] }
-winreg = "0.56"
 ureq = "3"
 open = "5"
 raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_UI_WindowsAndMessaging",
@@ -29,6 +31,10 @@ windows-sys = { version = "0.101", features = [
   "Win32_System_Threading",
   "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+x11rb = { version = "0.13", features = ["randr"] }
 
 [profile.release]
 lto = "thin"

@@ -27,6 +27,14 @@ fn find_rc() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "windows" {
+        // The .ico resource only applies to Windows executables; Linux uses a
+        // .desktop file and PNG icons instead (see PLAN_LINUX.md).
+        return;
+    }
 
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let icon = manifest.join("assets").join("icon.ico");

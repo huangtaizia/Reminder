@@ -34,28 +34,82 @@ pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 }
 
 // ── Fonts ───────────────────────────────────────────────────────────────────
+#[cfg(windows)]
 pub const FONT_REGULAR: &str = "SegoeUI";
+#[cfg(windows)]
 pub const FONT_BOLD: &str = "SegoeUI-Bold";
+#[cfg(windows)]
 pub const FONT_SEMIBOLD: &str = "SegoeUI-Semibold";
+#[cfg(windows)]
 pub const FONT_LIGHT: &str = "SegoeUI-Light";
+#[cfg(windows)]
 pub const FONT_ITALIC: &str = "SegoeUI-Italic";
+
+#[cfg(not(windows))]
+pub const FONT_REGULAR: &str = "NotoSans";
+#[cfg(not(windows))]
+pub const FONT_BOLD: &str = "NotoSans-Bold";
+#[cfg(not(windows))]
+pub const FONT_SEMIBOLD: &str = "NotoSans-SemiBold";
+#[cfg(not(windows))]
+pub const FONT_LIGHT: &str = "NotoSans-Light";
+#[cfg(not(windows))]
+pub const FONT_ITALIC: &str = "NotoSans-Italic";
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = std::path::Path::new("C:\\Windows\\Fonts");
-    let files = [
-        (FONT_REGULAR, "segoeui.ttf"),
-        (FONT_BOLD, "segoeuib.ttf"),
-        (FONT_SEMIBOLD, "seguisb.ttf"),
-        (FONT_LIGHT, "segoeuil.ttf"),
-        (FONT_ITALIC, "segoeuii.ttf"),
-    ];
     let mut loaded: Vec<&str> = Vec::new();
-    for (name, file) in files {
-        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+
+    #[cfg(windows)]
+    {
+        let dir = std::path::Path::new("C:\\Windows\\Fonts");
+        let files = [
+            (FONT_REGULAR, "segoeui.ttf"),
+            (FONT_BOLD, "segoeuib.ttf"),
+            (FONT_SEMIBOLD, "seguisb.ttf"),
+            (FONT_LIGHT, "segoeuil.ttf"),
+            (FONT_ITALIC, "segoeuii.ttf"),
+        ];
+        for (name, file) in files {
+            if let Ok(bytes) = std::fs::read(dir.join(file)) {
+                fonts
+                    .font_data
+                    .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+                loaded.push(name);
+            }
+        }
+    }
+
+    // Linux has no Segoe UI; ship Noto Sans (SIL OFL) so Vietnamese text
+    // renders identically on every machine.
+    #[cfg(not(windows))]
+    {
+        let bundled = [
+            (
+                FONT_REGULAR,
+                include_bytes!("../assets/fonts/NotoSans-Regular.ttf") as &[u8],
+            ),
+            (
+                FONT_BOLD,
+                include_bytes!("../assets/fonts/NotoSans-Bold.ttf") as &[u8],
+            ),
+            (
+                FONT_SEMIBOLD,
+                include_bytes!("../assets/fonts/NotoSans-SemiBold.ttf") as &[u8],
+            ),
+            (
+                FONT_LIGHT,
+                include_bytes!("../assets/fonts/NotoSans-Light.ttf") as &[u8],
+            ),
+            (
+                FONT_ITALIC,
+                include_bytes!("../assets/fonts/NotoSans-Italic.ttf") as &[u8],
+            ),
+        ];
+        for (name, bytes) in bundled {
             fonts
                 .font_data
-                .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+                .insert(name.to_string(), Arc::new(FontData::from_owned(bytes.to_vec())));
             loaded.push(name);
         }
     }
