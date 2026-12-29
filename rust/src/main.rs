@@ -113,6 +113,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             init_transparent_window_class(cc);
+            popup::register_main_window(cc);
             let app = app::ReminderApp::new(cc, should_start_hidden, tray_available);
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),

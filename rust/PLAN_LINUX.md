@@ -49,7 +49,7 @@
 - Đã kiểm chứng trong WSLg (có D-Bus session bus, **không** có StatusNotifierItem host): build debug/release 0 warning; log “no system tray host”; `--minimized` không ẩn cửa sổ; `xprop` cho `WM_CLASS(STRING) = "", "com.hhv.reminder"` và `_NET_WM_ICON` 128×128; `desktop-file-validate` pass cho cả `.desktop` mẫu lẫn entry autostart; `install.sh` ghi `Exec=` escape đúng với prefix chứa khoảng trắng và `$`.
 - **Chưa kiểm chứng — cần desktop Linux thật (Phase 5):** tray icon hiển thị và click trái/menu “Mở Reminder”/“Thoát” hoạt động; dock/taskbar ghép icon theo `.desktop` (X11 và Wayland); giao diện hộp thoại đóng 1/2 lựa chọn (chỉ kiểm tra bằng logic và build, chưa chụp được ảnh).
 
-## Phase 3a — Technical spike overlay X11 (~0,5–1 ngày, bắt buộc trước Phase 3)
+## Phase 3a — Technical spike overlay X11 (~0,5–1 ngày, bắt buộc trước Phase 3) — **XONG**
 
 Chứng minh trên GNOME Xorg, KDE X11, Xfce trước khi viết logic hoàn chỉnh. Chọn một trong hai hướng:
 
@@ -57,6 +57,19 @@ Chứng minh trên GNOME Xorg, KDE X11, Xfce trước khi viết logic hoàn ch�
 - **Hướng B — override-redirect:** không dựa WM, tự raise, tự quản focus. Ính bị WM can thiệp nhưng rủi ro tích hợp winit/egui cao hơn.
 
 Kết quả spike phải trả lời: WM nào giữ được topmost, grab keyboard có chặn Alt+Tab/Win+D không, grab pointer có cho chuột đi cả 2 màn hình không, transparency cần compositor không.
+
+**Kết quả (kiểm trong WSL2 Ubuntu, không có desktop Xorg thật):** Xvfb `:77` 1920×1200×24 (RANDR, XTEST), WM thật **openbox / metacity / xfwm4**, có và không có compositor (`xcompmgr`), thêm ca không có WM; `xdotool`, `wmctrl`, `xprop`, `xev`, `xwd`; render Vulkan phần mềm (lavapipe). Bộ kịch bản kiểm nằm trong WSL ở `~/.cache/reminder-spike/` (`spike.sh`, `closetest.sh`, `grabtest.sh`, `xwd2png.py`).
+
+- **Chọn Hướng A.** Viewport popup của egui là cửa sổ thường do WM quản lý (`_NET_WM_STATE_ABOVE`), kích thước đúng bằng virtual screen (1920×1200), nằm trên cùng `_NET_CLIENT_LIST_STACKING`. Hướng B không cần.
+- **Topmost/focus:** khi app khác xin kích hoạt (`wmctrl -a xterm`), popup giữ `_NET_ACTIVE_WINDOW` và được raise lại ≤ 200 ms. Raise cả frame của WM (reparenting) qua `query_tree`.
+- **Keyboard grab active thắng passive grab của WM:** giữ `XGrabKeyboard` thì Alt+Tab, Alt+F4 không có tác dụng (đối chứng: không có grab, Alt+Tab của openbox đổi cửa sổ). Phím gõ không lọt sang app khác. Vậy **không cần** fallback re-raise khi mất focus cho hotkey của WM.
+- **Bẫy:** grab active chỉ gửi event cho client giữ grab. Grab bằng kết nối `x11rb` riêng → winit (kết nối khác) **không nhận phím/chuột** → Esc/✕ chết. Giải pháp đã kiểm:
+  - Bàn phím: app giữ grab, đọc `KeyPress`/`KeyRelease` rồi chuyển tiếp sang cửa sổ popup bằng `SendEvent` (winit không lọc event tổng hợp ở đây) → Esc hoạt động.
+  - Chuột: **không** grab bằng x11rb mà dùng `ViewportCommand::CursorGrab(Confined)` của chính winit (winit giữ grab nên vẫn nhận event). Popup phủ cả virtual screen nên chuột đi tự do tới cả 4 góc (0,0) → (1919,1199), click không sang app khác, hover và click ✕ hoạt động.
+- **Retry grab:** khi client khác đang giữ keyboard grab, phím bị client đó nuốt (Esc chưa tác dụng); sau khi nhả, app lấy grab trong vòng retry 100 ms và Esc đóng bình thường.
+- **Transparency cần compositor:** có compositor → nền mờ 32% thấy xuyên cửa sổ bên dưới như Windows. Không có compositor → vùng trong suốt hiển thị thành **đen đặc** (thẻ vẫn hiện đúng); chấp nhận làm fallback nền tối.
+- Đạt với cả 3 WM, có/không compositor và ca không có WM: Alt+Tab chặn, Alt+F4 không đóng, click ngoài thẻ không đóng, Esc/✕ đóng, sau khi đóng phím gõ tới app khác bình thường.
+- **Chưa kiểm chứng (chờ VM/desktop thật — Phase 5):** GNOME Xorg (mutter), KDE X11 (KWin), Xfce thật; **đa màn hình** (Xvfb chỉ có 1 output → mới kiểm grab không confine trên 1 màn hình); HiDPI/DPI hỗn hợp; Win+D (không có trong môi trường kiểm); timestamp 0 trong `_NET_ACTIVE_WINDOW` có được WM thật chấp nhận không (cơ chế chính vẫn là `XSetInputFocus` + raise mỗi 200 ms).
 
 ## Phase 3 — Popup overlay trên Linux (~1–2 ngày, sau spike)
 
@@ -72,6 +85,19 @@ Kết quả spike phải trả lời: WM nào giữ được topmost, grab keybo
   - Chặn Alt+F4; chỉ đóng bằng ✕/Esc/timeout.
 - Wayland: fallback fullscreen borderless + `always_on_top`; không đảm bảo chặn Alt+Tab/click toàn cục. GNOME Wayland chỉ đạt mức này; một số compositor hỗ trợ layer-shell (Hyprland, Sway, KWin tùy phiên bản) có thể nâng cấp sau nhưng không nằm trong scope bản đầu.
 - **Xong khi (X11):** click nền mờ không đóng, click sang app khác bị chặn, chuột đi cả 2 màn hình, Alt+Tab không chuyển cửa sổ, ✕/Esc/timeout đóng đúng.
+
+**Trạng thái (Phase 3 — xong phần code X11 theo Hướng A, nằm trong commit Phase 3a):**
+
+- `rust/src/popup.rs`, module `overlay` cho `target_os = "linux"`:
+  - Kết nối X riêng (`x11rb::rust_connection`) trên thread UI, chỉ bật khi app chạy backend X11 (`DISPLAY` có, `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` không — khớp cách winit chọn backend).
+  - `viewport_rect`: hợp các CRTC đang hoạt động của RandR (fallback kích thước screen), đổi ra egui points theo `pixels_per_point`; `primary_center`: tâm output primary (fallback CRTC đầu tiên).
+  - Tìm XID popup bằng `_NET_WM_PID` + `_NET_WM_NAME == "Reminder"`, loại trừ XID cửa sổ chính (`register_main_window` qua `cc.window_handle()`); cache XID, tái xác minh mỗi 200 ms.
+  - Mỗi frame: kiểm geometry (kích thước + vị trí so với virtual screen) và `GetInputFocus`; định kỳ 200 ms hoặc khi lệch: `ConfigureWindow` (vị trí, kích thước, `Above`) cho popup và frame của WM, `XSetInputFocus`, gửi `_NET_ACTIVE_WINDOW`; phát lại `GrabKeyboard` (server tự nhả grab khi cửa sổ không còn viewable).
+  - Grab keyboard thất bại (`AlreadyGrabbed`, `NotViewable`) → thử lại sau 100 ms. `SendEvent` chuyển tiếp phím cho winit.
+  - Chuột: `CursorGrab::Confined` qua viewport command (winit), gửi mỗi frame (winit bỏ qua nếu đã giữ).
+  - Nhả grab khi popup đóng (`unlock_cursor`) và khi thoát.
+- Wayland (không X11): popup fullscreen borderless, luôn trên, không grab.
+- Đã kiểm trên Xvfb như mô tả ở Phase 3a. Chưa kiểm trên desktop thật/đa màn hình.
 
 ## Phase 4 — Updater & settings cho Linux (~0,5 ngày)
 
@@ -98,9 +124,9 @@ Kết quả spike phải trả lời: WM nào giữ được topmost, grab keybo
 
 **Rủi ro chính**
 
-- Keyboard/pointer grab trên X11 có thể khác nhau giữa GNOME Xorg, KDE X11, Xfce → cần test thực tế và có cơ chế re-grab.
-- Override-redirect có thể xung đột với winit/egui; cần spike trước khi commit kiến trúc.
-- Transparency trên X11 cần compositor; không có compositor có thể phải fallback nền tối.
+- ~~Keyboard/pointer grab trên X11 có thể khác nhau giữa GNOME Xorg, KDE X11, Xfce~~ → đã kiểm với openbox/metacity/xfwm4 (Hướng A, grab keyboard active + `CursorGrab` của winit); WM thật của GNOME/KDE/Xfce vẫn cần kiểm ở Phase 5.
+- ~~Override-redirect có thể xung đột với winit/egui~~ → không dùng (chọn Hướng A).
+- Transparency trên X11 cần compositor; không có compositor thì nền mờ thành nền đen đặc (đã thấy trên Xvfb không compositor).
 - Wayland không thể đạt 100% hành vi khóa như Windows trên mọi compositor.
 - Tray Linux phụ thuộc StatusNotifierItem host/desktop environment.
 - Không có môi trường Xorg thật thì không thể xác nhận pass hoàn toàn.

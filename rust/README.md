@@ -48,8 +48,16 @@ sudo packaging/linux/install.sh target/release/reminder /usr/local
 - Desktop integration: the window reports `com.hhv.reminder` as its X11
   `WM_CLASS` class / Wayland app id, matching
   `packaging/linux/com.hhv.reminder.desktop` and the installed hicolor icons.
-- The reminder popup overlay for Linux is still being ported; see
-  `PLAN_LINUX.md` for the status of each phase.
+- Reminder popup on Linux:
+  - **X11 session:** the popup covers every monitor, stays on top and keeps the
+    keyboard and pointer (Alt+Tab / Alt+F4 / clicks on other windows do nothing),
+    while the mouse can still move across all monitors. Close it with Esc or ✕.
+    A compositor is needed for the dimmed backdrop; without one the backdrop is
+    plain black.
+  - **Wayland session:** the popup is a plain borderless always-on-top window;
+    the compositor does not allow apps to block Alt+Tab or clicks elsewhere.
+  - Verified so far only on a headless X server (openbox, metacity, xfwm4); see
+    `PLAN_LINUX.md` for what is still unverified.
 
 ## Supported arguments
 
