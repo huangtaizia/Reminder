@@ -58,6 +58,15 @@ sudo packaging/linux/install.sh target/release/reminder /usr/local
     the compositor does not allow apps to block Alt+Tab or clicks elsewhere.
   - Verified so far only on a headless X server (openbox, metacity, xfwm4); see
     `PLAN_LINUX.md` for what is still unverified.
+- Updates: the Linux build never offers the Windows portable `.exe`. The
+  version check (click the version in the sidebar, or "Kiểm tra cập nhật")
+  still reports a newer release, and the dialog then links to the release page
+  (`releaseUrl` in a custom manifest, otherwise the GitHub releases page);
+  update with your package manager or a manual download. There is no
+  self-update on Linux. Without a tray host the "Khởi động thu nhỏ" setting is
+  disabled (there is nothing to hide the window into).
+- Links open through `xdg-open` (then `gio`/`gnome-open`/`kde-open` as
+  fallbacks); under WSL the Windows default handler is used instead.
 
 ## Supported arguments
 

@@ -99,10 +99,20 @@ Kết quả spike phải trả lời: WM nào giữ được topmost, grab keybo
 - Wayland (không X11): popup fullscreen borderless, luôn trên, không grab.
 - Đã kiểm trên Xvfb như mô tả ở Phase 3a. Chưa kiểm trên desktop thật/đa màn hình.
 
-## Phase 4 — Updater & settings cho Linux (~0,5 ngày)
+## Phase 4 — Updater & settings cho Linux (~0,5 ngày) — **XONG**
 
 - `updater.rs` / `app.rs`: không tải/ghi đè `windows.portableExe.url` trên Linux; ẩn hoặc vô hiệu hóa auto-update Windows-only; thông báo cập nhật thủ công nếu phù hợp.
 - Rà các chuỗi/logic còn gắn Windows; đảm bảo `open::that` hoạt động qua `xdg-open`.
+
+Kết quả:
+
+- `model.rs`: `UpdateManifest.download_url()` trả `None` ngoài Windows; manifest nhận thêm `releaseUrl` tùy chọn (manifest tùy chỉnh). `updater.rs`: backend GitHub chỉ gắn asset `.exe` khi build Windows và luôn điền `releaseUrl = https://github.com/<repo>/releases/latest`; tách phần phân tích GitHub release thành `manifest_from_github_release` có unit test (5 test, chạy offline trên cả Windows lẫn Linux); `parse_semver` bỏ tiền tố `v/V`.
+- Hộp thoại Cập nhật trên Linux: không có nút tải `.exe` kể cả khi manifest có `windows.portableExe.url`; thay vào đó là dòng cảnh báo "Bản Linux không tự tải về…" + nút "Mở trang phát hành" khi manifest có `releaseUrl`; badge cập nhật ở sidebar vẫn hoạt động (kiểm tra lúc khởi động).
+- Trang Cài đặt: mô tả phiên bản theo nền tảng; toggle "Khởi động thu nhỏ" bị vô hiệu kèm ghi chú "Cần khay hệ thống (desktop này không có tray)" khi không có tray host; nhãn "Chạy khi đăng nhập" (Linux).
+- `open::that`: crate `open` 5.4.5 gọi `xdg-open` trước ở Linux (rồi `gio open`, `gnome-open`, `kde-open6/5/kde-open`); trong WSL chuyển cho PowerShell (trình xử lý mặc định của Windows) trước, rồi mới tới `xdg-open`.
+- Kèm theo: nút "Xóa cache" và "Đặt lại tất cả" trải hết chiều rộng cột chữ của card (trước đây nhỏ, căn giữa trên card rộng ~1100 px, mất cân đối); dòng thông báo sau khi xóa cache căn trái cùng lề với tiêu đề.
+- Đã kiểm trên Xvfb (X11, không có tray host): trang Cài đặt hiện toggle "Khởi động thu nhỏ" mờ và click không đổi `startMinimized`; click "Chạy khi đăng nhập" tạo/xóa `~/.config/autostart/com.hhv.reminder.desktop`; hộp thoại Cập nhật với manifest cục bộ `9.9.9` + `windows.portableExe.url` hiện nút "Mở trang phát hành", không có nút tải `.exe`; nguồn GitHub thật (`2.0.0`) báo "mới nhất"; click "Xóa cache" hiện thông báo dưới nút. Build debug/release 0 warning trên Windows và Linux; 5 unit test pass.
+- **Chưa kiểm chứng (cần desktop thật — Phase 5):** click "Mở trang phát hành" mở trình duyệt qua `xdg-open` (không bấm trong WSL vì crate sẽ chuyển cho PowerShell trên desktop Windows); trạng thái có tray host để toggle "Khởi động thu nhỏ" bật/tắt được.
 
 ## Phase 5 — Kiểm thử & acceptance (~1 ngày)
 

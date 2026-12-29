@@ -3,6 +3,7 @@ use crate::editor::{EditorForm, RepeatMode};
 use crate::icons::{self, IconSet, ICONS};
 use crate::model::{
     AppSettings, PersistedState, Reminder, ReminderConfig, SettingsPatch, UpdateCheckResult,
+    UpdateManifest,
 };
 use crate::popup::{self, PopupState};
 use crate::scheduler::{now_ms, Scheduler};
@@ -179,7 +180,8 @@ impl ReminderApp {
     }
 
     /// Mirrors the Electron `settings:set` handler: persist, reschedule, and
-    /// re-sync the Windows Run entry with the current autostart settings.
+    /// re-sync the autostart entry (Windows Run key / XDG autostart file)
+    /// with the current autostart settings.
     fn apply_settings_patch(&mut self, patch: SettingsPatch) {
         self.state = store::set_settings(&patch);
         self.scheduler.reschedule_all(&mut self.state);
@@ -649,6 +651,7 @@ impl eframe::App for ReminderApp {
                     &self.state.settings,
                     &self.cache_message,
                     &self.icons,
+                    self.tray_available,
                     enabled,
                     &mut actions,
                 ),
@@ -3037,6 +3040,7 @@ fn render_settings(
     settings: &AppSettings,
     cache_message: &str,
     icons: &IconSet,
+    tray_available: bool,
     enabled: bool,
     actions: &mut Vec<Action>,
 ) {
@@ -3098,7 +3102,13 @@ fn render_settings(
             } else {
                 ("Chạy khi đăng nhập", "Tự động mở khi đăng nhập vào máy tính")
             };
-            let desc_min = "Ẩn cửa sổ khi khởi động, chạy dưới tray";
+            let desc_min = if tray_available {
+                "Ẩn cửa sổ khi khởi động, chạy dưới tray"
+            } else {
+                // Nothing to bring the window back from, so the setting
+                // would have no effect.
+                "Cần khay hệ thống (desktop này không có tray)"
+            };
             let info_h = SETTING_TITLE_H + 3.0 + SETTING_DESC_H;
             let toggle_row_h = 16.0 + info_h + 16.0;
             for (i, (title, desc, value, salt, action_kind)) in [
@@ -3134,7 +3144,9 @@ fn render_settings(
                     Pos2::new(row.right() - 18.0 - 44.0, row.center().y - 12.0),
                     Vec2::new(44.0, 24.0),
                 );
-                if toggle_widget(ui, tr, *value, enabled, *salt) {
+                // Row 1 ("start minimized") needs a tray to hide into.
+                let row_enabled = enabled && (*action_kind == 0 || tray_available);
+                if toggle_widget(ui, tr, *value, row_enabled, *salt) {
                     match action_kind {
                         0 => actions.push(Action::SettingRunOnStartup(!*value)),
                         _ => actions.push(Action::SettingStartMinimized(!*value)),
@@ -3149,10 +3161,17 @@ fn render_settings(
             // ── Cập nhật ──
             section_label(ui, "Cập nhật");
             list_top_pad(ui);
-            let ver_desc = format!(
-                "{} — Kiểm tra bản portable mới (máy chủ cập nhật được tích hợp sẵn trong bản cài).",
-                updater::app_version()
-            );
+            let ver_desc = if cfg!(windows) {
+                format!(
+                    "{} — Kiểm tra bản portable mới (máy chủ cập nhật được tích hợp sẵn trong bản cài).",
+                    updater::app_version()
+                )
+            } else {
+                format!(
+                    "{} — Kiểm tra phiên bản mới; cập nhật qua trình quản lý gói hoặc tải bản mới từ trang phát hành.",
+                    updater::app_version()
+                )
+            };
             let ver_info_h = setting_info_height(&p, &ver_desc, inner_w);
             let update_row_h = 16.0 + ver_info_h + 12.0 + 42.0 + 16.0;
             {
@@ -3218,10 +3237,10 @@ fn render_settings(
                     cache_desc,
                 );
                 let label = "Xóa cache";
-                let bw = theme::measure_text(&rp, label, 14.0, theme::semibold()).x + 36.0;
+                // The action spans the text column, matching the card's width.
                 let btn = Rect::from_min_size(
-                    Pos2::new(row.center().x - bw / 2.0, row.top() + 16.0 + used + 10.0),
-                    Vec2::new(bw, 42.0),
+                    Pos2::new(row.left() + 18.0, row.top() + 16.0 + used + 10.0),
+                    Vec2::new(inner_w, 42.0),
                 );
                 if draw_secondary_button(ui, btn, label, enabled, "clear_cache_btn") {
                     actions.push(Action::ClearCache);
@@ -3241,7 +3260,7 @@ fn render_settings(
                     let my = btn.bottom() + 10.0;
                     let _ = my;
                     rp.galley(
-                        Pos2::new(row.center().x - g.size().x / 2.0, btn.bottom() + 10.0),
+                        Pos2::new(row.left() + 18.0, btn.bottom() + 10.0),
                         g,
                         TEXT_MUTED,
                     );
@@ -3270,10 +3289,10 @@ fn render_settings(
                 );
                 let label = "Đặt lại tất cả";
                 let lw = theme::measure_text(&rp, label, 14.0, theme::semibold()).x;
-                let bw = 13.0 + 7.0 + lw + 36.0;
+                // Full width of the text column, like "Xóa cache" above.
                 let btn = Rect::from_min_size(
-                    Pos2::new(row.center().x - bw / 2.0, row.top() + 16.0 + used + 10.0),
-                    Vec2::new(bw, 42.0),
+                    Pos2::new(row.left() + 18.0, row.top() + 16.0 + used + 10.0),
+                    Vec2::new(inner_w, 42.0),
                 );
                 let hov = enabled && ctx.pointer_hover_pos().map(|q| btn.contains(q)).unwrap_or(false);
                 let bg = if hov {
@@ -3490,6 +3509,30 @@ fn render_close_dialog(ctx: &Context, screen: Rect, icons: &IconSet, tray_availa
     });
 }
 
+/// What the "new version available" state offers next to the release notes:
+/// a warning line when nothing can be downloaded for this platform, and a
+/// button (label + URL) to open. Windows downloads the portable executable;
+/// Linux has no self-update, so it gets a link to the release page when the
+/// manifest knows it.
+fn update_offer(manifest: &UpdateManifest) -> (Option<&'static str>, Option<(&'static str, String)>) {
+    if let Some(url) = manifest.download_url() {
+        return (None, Some(("Mở liên kết tải xuống", url)));
+    }
+    if cfg!(windows) {
+        return (
+            Some("Manifest chưa có URL tải (windows.portableExe.url). Liên hệ quản trị để bổ sung."),
+            None,
+        );
+    }
+    match manifest.release_url() {
+        Some(url) => (
+            Some("Bản Linux không tự tải về. Cập nhật qua trình quản lý gói của bạn hoặc tải bản mới từ trang phát hành."),
+            Some(("Mở trang phát hành", url)),
+        ),
+        None => (Some("Bản Linux không tự tải về. Hãy cập nhật qua trình quản lý gói của bạn."), None),
+    }
+}
+
 fn render_update_modal(
     ctx: &Context,
     screen: Rect,
@@ -3503,8 +3546,10 @@ fn render_update_modal(
     let title = if checking { "Đang kiểm tra cập nhật" } else { "Cập nhật ứng dụng" };
     let sub = if checking {
         "Đang tải thông tin phiên bản từ máy chủ…"
-    } else {
+    } else if cfg!(windows) {
         "Portable — sau khi tải, thay file chạy theo hướng dẫn nội bộ hoặc pipeline cài đặt của bạn."
+    } else {
+        "Bản Linux — cập nhật qua trình quản lý gói của bạn, hoặc tải bản mới từ trang phát hành."
     };
     let title_g = layout_sp(&p0, title, 18.0, theme::bold(), TEXT, 0.0, Some(24.0), inner_w, 1);
     let sub_g = layout_sp(
@@ -3561,12 +3606,11 @@ fn render_update_modal(
                     }
                     h += 12.0;
                 }
-                if manifest.download_url().is_some() {
-                    h += 44.0;
-                } else {
+                let (hint, link) = update_offer(manifest);
+                if let Some(text) = hint {
                     let g = layout_sp(
                         &p0,
-                        "Manifest chưa có URL tải (windows.portableExe.url). Liên hệ quản trị để bổ sung.",
+                        text,
                         13.0,
                         theme::regular(),
                         theme::rgba(240, 180, 100, 217),
@@ -3576,6 +3620,12 @@ fn render_update_modal(
                         usize::MAX,
                     );
                     h += g.size().y;
+                    if link.is_some() {
+                        h += 12.0;
+                    }
+                }
+                if link.is_some() {
+                    h += 44.0;
                 }
                 content_h = h;
             }
@@ -3733,7 +3783,27 @@ fn render_update_modal(
                         }
                         y += 12.0;
                     }
-                    if let Some(url) = manifest.download_url() {
+                    let (hint, link) = update_offer(manifest);
+                    if let Some(text) = hint {
+                        let g = layout_sp(
+                            &p,
+                            text,
+                            13.0,
+                            theme::regular(),
+                            theme::rgba(240, 180, 100, 217),
+                            0.0,
+                            Some(19.5),
+                            inner_w,
+                            usize::MAX,
+                        );
+                        let gh = g.size().y;
+                        p.galley(Pos2::new(x, y), g, theme::rgba(240, 180, 100, 217));
+                        y += gh;
+                        if link.is_some() {
+                            y += 12.0;
+                        }
+                    }
+                    if let Some((label, url)) = link {
                         let btn = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, 44.0));
                         let hov = ptr.map(|q| btn.contains(q)).unwrap_or(false);
                         let bp = p.clone();
@@ -3751,7 +3821,7 @@ fn render_update_modal(
                         theme::text_al(
                             &bp,
                             btn.center(),
-                            "Mở liên kết tải xuống",
+                            label,
                             14.0,
                             theme::semibold(),
                             Color32::WHITE,
@@ -3765,21 +3835,6 @@ fn render_update_modal(
                             actions.push(Action::UpdateOpenUrl(url));
                         }
                         y += 44.0;
-                    } else {
-                        let g = layout_sp(
-                            &p,
-                            "Manifest chưa có URL tải (windows.portableExe.url). Liên hệ quản trị để bổ sung.",
-                            13.0,
-                            theme::regular(),
-                            theme::rgba(240, 180, 100, 217),
-                            0.0,
-                            Some(19.5),
-                            inner_w,
-                            usize::MAX,
-                        );
-                        let gh = g.size().y;
-                        p.galley(Pos2::new(x, y), g, theme::rgba(240, 180, 100, 217));
-                        y += gh;
                     }
                 }
                 UpdateCheckResult::Error { error } => {

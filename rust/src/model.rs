@@ -212,6 +212,9 @@ pub struct UpdateManifest {
     pub notes_lines: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<WindowsAssets>,
+    /// Human-facing release page (GitHub releases for the GitHub backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
 }
 
 impl UpdateManifest {
@@ -234,11 +237,25 @@ impl UpdateManifest {
         Vec::new()
     }
 
+    /// Download link for a file the user can run after downloading. Only the
+    /// Windows build has one (`windows.portableExe.url`); the Linux build is
+    /// updated through a package or a manual download from the release page,
+    /// so the Windows executable is never offered there.
     pub fn download_url(&self) -> Option<String> {
+        if !cfg!(windows) {
+            return None;
+        }
         self.windows
             .as_ref()
             .and_then(|w| w.portable_exe.as_ref())
             .map(|p| p.url.trim().to_string())
+            .filter(|u| !u.is_empty())
+    }
+
+    pub fn release_url(&self) -> Option<String> {
+        self.release_url
+            .as_deref()
+            .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty())
     }
 }

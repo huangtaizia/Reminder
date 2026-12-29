@@ -10,7 +10,8 @@ pub fn app_version() -> String {
 }
 
 fn parse_semver(s: &str) -> [u64; 3] {
-    let trimmed = s.trim();
+    // Manifests may carry the tag as-is (`v2.1.0`), like GitHub releases.
+    let trimmed = s.trim().trim_start_matches(['v', 'V']);
     let mut parts = [0u64; 3];
     for (i, piece) in trimmed.split('.').take(3).enumerate() {
         let digits: String = piece.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -115,7 +116,17 @@ fn fetch_manifest_from_github(agent: &ureq::Agent, repo: &str) -> Result<UpdateM
             ("X-GitHub-Api-Version", "2022-11-28"),
         ],
     )?;
-    let release: GhRelease = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    manifest_from_github_release(&body, repo)
+}
+
+/// Builds the manifest from a GitHub `releases/latest` response.
+///
+/// The portable `.exe` asset is only wired up for the Windows build; on Linux
+/// the manifest carries the release page instead (`release_url`), because a
+/// Linux package is updated through the package manager or a manual
+/// download. `repo` is only used to build that page URL.
+fn manifest_from_github_release(body: &str, repo: &str) -> Result<UpdateManifest, String> {
+    let release: GhRelease = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let version = release
         .tag_name
         .unwrap_or_default()
@@ -126,26 +137,34 @@ fn fetch_manifest_from_github(agent: &ureq::Agent, repo: &str) -> Result<UpdateM
         return Err("GitHub release thiếu tag_name".to_string());
     }
     let assets = release.assets.unwrap_or_default();
-    let lower_name = |a: &GhAsset| a.name.clone().unwrap_or_default().to_ascii_lowercase();
-    let exe_asset = assets
-        .iter()
-        .find(|a| {
-            let n = lower_name(a);
-            n.starts_with("reminder-") && n.ends_with(".exe")
+    let windows = if cfg!(windows) {
+        let lower_name = |a: &GhAsset| a.name.clone().unwrap_or_default().to_ascii_lowercase();
+        let exe_asset = assets
+            .iter()
+            .find(|a| {
+                let n = lower_name(a);
+                n.starts_with("reminder-") && n.ends_with(".exe")
+            })
+            .or_else(|| assets.iter().find(|a| lower_name(a).ends_with(".exe")));
+        let download_url = exe_asset
+            .and_then(|a| a.browser_download_url.clone())
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+        download_url.map(|url| WindowsAssets {
+            portable_exe: Some(crate::model::PortableExeAsset { url, sha256: None }),
         })
-        .or_else(|| assets.iter().find(|a| lower_name(a).ends_with(".exe")));
-    let download_url = exe_asset
-        .and_then(|a| a.browser_download_url.clone())
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty());
+    } else {
+        None
+    };
+    let repo = repo.trim().trim_matches('/').to_string();
+    let release_url = (!repo.is_empty()).then(|| format!("https://github.com/{repo}/releases/latest"));
 
     Ok(UpdateManifest {
         version,
         notes_lines: Some(parse_release_notes(release.body.as_deref())),
         notes: None,
-        windows: download_url.map(|url| WindowsAssets {
-            portable_exe: Some(crate::model::PortableExeAsset { url, sha256: None }),
-        }),
+        windows,
+        release_url,
     })
 }
 
@@ -190,5 +209,75 @@ pub fn check_for_updates() -> UpdateCheckResult {
             }
         }
         Err(e) => UpdateCheckResult::Error { error: e },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `r###` because the body itself starts with `"##`, which would close an `r#"` raw string.
+    const RELEASE_JSON: &str = r###"{
+        "tag_name": "v2.1.0",
+        "body": "## What's new\n- Header\n* Note one\n\n- Note two",
+        "assets": [
+            {"name": "Reminder-2.1.0.exe", "browser_download_url": "https://example.invalid/Reminder-2.1.0.exe"},
+            {"name": "release-notes.txt"}
+        ]
+    }"###;
+
+    #[test]
+    fn github_release_parses_per_platform() {
+        let m = manifest_from_github_release(RELEASE_JSON, "huangtaizia/Reminder").unwrap();
+        assert_eq!(m.version, "2.1.0");
+        assert_eq!(m.note_lines(), vec!["## What's new", "Header", "Note one", "Note two"]);
+        assert_eq!(
+            m.release_url().as_deref(),
+            Some("https://github.com/huangtaizia/Reminder/releases/latest")
+        );
+        let url = m.download_url();
+        if cfg!(windows) {
+            assert_eq!(url.as_deref(), Some("https://example.invalid/Reminder-2.1.0.exe"));
+        } else {
+            // The Windows executable is never offered as a download on Linux.
+            assert!(url.is_none());
+        }
+    }
+
+    #[test]
+    fn github_release_without_tag_is_an_error() {
+        let err = manifest_from_github_release(r#"{"tag_name": " ", "assets": []}"#, "a/b").unwrap_err();
+        assert!(err.contains("tag_name"));
+    }
+
+    #[test]
+    fn github_release_without_assets_still_has_a_release_page() {
+        let m = manifest_from_github_release(r#"{"tag_name": "v3.0.0"}"#, "a/b").unwrap();
+        assert!(m.download_url().is_none());
+        assert_eq!(m.release_url().as_deref(), Some("https://github.com/a/b/releases/latest"));
+    }
+
+    #[test]
+    fn custom_manifest_keeps_the_release_page_optional() {
+        let m: UpdateManifest = serde_json::from_str(
+            r#"{"version":"2.1.0","windows":{"portableExe":{"url":"https://example.invalid/r.exe"}}}"#,
+        )
+        .unwrap();
+        assert!(m.release_url().is_none());
+        assert_eq!(m.download_url().is_some(), cfg!(windows));
+        let m: UpdateManifest =
+            serde_json::from_str(r#"{"version":"2.1.0","releaseUrl":"https://example.invalid/releases"}"#).unwrap();
+        assert_eq!(m.release_url().as_deref(), Some("https://example.invalid/releases"));
+        assert_eq!(m.download_url(), None);
+    }
+
+    #[test]
+    fn semver_compares_numerically() {
+        assert_eq!(compare_semver("2.0.0", "2.0.0"), 0);
+        assert!(compare_semver("2.1.0", "2.0.9") > 0);
+        assert!(compare_semver("2.0.10", "2.0.9") > 0);
+        assert!(compare_semver("1.9.9", "2.0.0") < 0);
+        assert_eq!(compare_semver("2.0", "2.0.0"), 0);
+        assert!(compare_semver("v2.0.1", "2.0.0") > 0);
     }
 }
