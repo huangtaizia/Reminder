@@ -3024,6 +3024,53 @@ fn draw_secondary_button(ui: &Ui, rect: Rect, label: &str, enabled: bool, salt: 
     enabled && r.clicked()
 }
 
+/// Destructive action drawn as a red outline instead of a solid fill, for
+/// wide buttons where a solid red bar would dominate the page. `icon` is an
+/// `IconSet` name drawn before the label.
+fn draw_danger_outline_button(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    icons: &IconSet,
+    icon: &str,
+    enabled: bool,
+    salt: impl Hash + std::fmt::Debug,
+) -> bool {
+    let ctx = ui.ctx();
+    let p = ui.painter().clone();
+    let hov = enabled && ctx.pointer_hover_pos().map(|q| rect.contains(q)).unwrap_or(false);
+    let fill = if hov {
+        Color32::from_rgba_unmultiplied(0xec, 0x5a, 0x4a, 50)
+    } else {
+        Color32::from_rgba_unmultiplied(0xec, 0x5a, 0x4a, 24)
+    };
+    p.rect_filled(rect, theme::cr(8.0), fill);
+    let edge: u8 = if hov { 200 } else { 150 };
+    p.rect_stroke(
+        rect,
+        theme::cr(8.0),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0xec, 0x5a, 0x4a, edge)),
+        egui::StrokeKind::Inside,
+    );
+    let red = Color32::from_rgb(0xf2, 0x9b, 0x91);
+    let tw = theme::measure_text(&p, label, 14.0, theme::semibold()).x;
+    let iw = 13.0 + 7.0;
+    let sx = rect.center().x - (iw + tw) / 2.0;
+    icons.draw_centered(&p, icon, Pos2::new(sx + 6.5, rect.center().y), 13.0, red);
+    theme::text_al(
+        &p,
+        Pos2::new(sx + iw, rect.center().y),
+        label,
+        14.0,
+        theme::semibold(),
+        red,
+        Align2::LEFT_CENTER,
+    );
+    let r = interactive(ui, rect, salt, Sense::click());
+    cursor_if(ctx, hov, enabled);
+    enabled && r.clicked()
+}
+
 fn draw_setting_row_bg(p: &Painter, row: Rect) {
     p.rect_filled(row, theme::cr(16.0), theme::rgba(255, 255, 255, 8));
     p.rect_stroke(
@@ -3044,7 +3091,6 @@ fn render_settings(
     enabled: bool,
     actions: &mut Vec<Action>,
 ) {
-    let ctx = ui.ctx().clone();
     let p = ui.painter().clone();
     let header_h = paint_content_header(&p, content, "Settings", "Customize your experience");
     let body = Rect::from_min_max(
@@ -3206,123 +3252,81 @@ fn render_settings(
             // ── Dữ liệu ──
             section_label(ui, "Dữ liệu");
             list_top_pad(ui);
-            let cache_desc = "Dọn bộ nhớ đệm thủ công khi cần xử lý lỗi hiển thị hoặc dữ liệu cache cũ.";
-            let cache_info_h = setting_info_height(&p, cache_desc, inner_w);
+            // Both data actions share one card; the buttons sit side by side,
+            // each half of the text column, like the button rows in the
+            // dialogs. The destructive one is outlined so it does not become
+            // a solid red bar.
+            let data_desc =
+                "Dọn bộ nhớ đệm khi cần xử lý lỗi hiển thị; đặt lại sẽ xóa toàn bộ nhắc nhở và cài đặt về mặc định.";
+            let data_info_h = setting_info_height(&p, data_desc, inner_w);
             let msg_h = if cache_message.is_empty() {
                 0.0
             } else {
                 setting_desc_height(&p, cache_message, inner_w)
             };
-            let cache_row_h = 16.0
-                + cache_info_h
-                + 10.0
+            let data_row_h = 16.0
+                + data_info_h
+                + 14.0
                 + 42.0
                 + if cache_message.is_empty() { 0.0 } else { 10.0 + msg_h }
                 + 16.0;
-            {
-                let (area, _) =
-                    ui.allocate_exact_size(Vec2::new(total_w, cache_row_h), Sense::hover());
-                let row = Rect::from_min_size(
-                    Pos2::new(area.left() + pad_x, area.top()),
-                    Vec2::new(row_w, cache_row_h),
-                );
-                let rp = ui.painter().clone();
-                draw_setting_row_bg(&rp, row);
-                let used = draw_setting_info(
-                    &rp,
-                    row.left() + 18.0,
-                    row.top() + 16.0,
-                    inner_w,
-                    "Xóa cache ứng dụng",
-                    cache_desc,
-                );
-                let label = "Xóa cache";
-                // The action spans the text column, matching the card's width.
-                let btn = Rect::from_min_size(
-                    Pos2::new(row.left() + 18.0, row.top() + 16.0 + used + 10.0),
-                    Vec2::new(inner_w, 42.0),
-                );
-                if draw_secondary_button(ui, btn, label, enabled, "clear_cache_btn") {
-                    actions.push(Action::ClearCache);
-                }
-                if !cache_message.is_empty() {
-                    let g = layout_sp(
-                        &rp,
-                        cache_message,
-                        13.0,
-                        theme::regular(),
-                        TEXT_MUTED,
-                        0.0,
-                        Some(SETTING_DESC_H),
-                        inner_w,
-                        usize::MAX,
-                    );
-                    let my = btn.bottom() + 10.0;
-                    let _ = my;
-                    rp.galley(
-                        Pos2::new(row.left() + 18.0, btn.bottom() + 10.0),
-                        g,
-                        TEXT_MUTED,
-                    );
-                }
+            let (area, _) =
+                ui.allocate_exact_size(Vec2::new(total_w, data_row_h), Sense::hover());
+            let row = Rect::from_min_size(
+                Pos2::new(area.left() + pad_x, area.top()),
+                Vec2::new(row_w, data_row_h),
+            );
+            let rp = ui.painter().clone();
+            draw_setting_row_bg(&rp, row);
+            let used = draw_setting_info(
+                &rp,
+                row.left() + 18.0,
+                row.top() + 16.0,
+                inner_w,
+                "Dữ liệu ứng dụng",
+                data_desc,
+            );
+            let btn_y = row.top() + 16.0 + used + 14.0;
+            let half_w = (inner_w - 12.0) / 2.0;
+            let cache_btn = Rect::from_min_size(
+                Pos2::new(row.left() + 18.0, btn_y),
+                Vec2::new(half_w, 42.0),
+            );
+            if draw_secondary_button(ui, cache_btn, "Xóa cache", enabled, "clear_cache_btn") {
+                actions.push(Action::ClearCache);
             }
-            list_gap(ui, 8.0);
-            let reset_desc = "Xóa toàn bộ nhắc nhở và cài đặt về mặc định";
-            let reset_info_h = setting_info_height(&p, reset_desc, inner_w);
-            let reset_row_h = 16.0 + reset_info_h + 10.0 + 42.0 + 16.0;
-            {
-                let (area, _) =
-                    ui.allocate_exact_size(Vec2::new(total_w, reset_row_h), Sense::hover());
-                let row = Rect::from_min_size(
-                    Pos2::new(area.left() + pad_x, area.top()),
-                    Vec2::new(row_w, reset_row_h),
-                );
-                let rp = ui.painter().clone();
-                draw_setting_row_bg(&rp, row);
-                let used = draw_setting_info(
+            let reset_btn = Rect::from_min_size(
+                Pos2::new(cache_btn.right() + 12.0, btn_y),
+                Vec2::new(half_w, 42.0),
+            );
+            if draw_danger_outline_button(
+                ui,
+                reset_btn,
+                "Đặt lại tất cả",
+                icons,
+                "delete",
+                enabled,
+                "reset_all_btn",
+            ) {
+                actions.push(Action::ResetAll);
+            }
+            if !cache_message.is_empty() {
+                let g = layout_sp(
                     &rp,
-                    row.left() + 18.0,
-                    row.top() + 16.0,
+                    cache_message,
+                    13.0,
+                    theme::regular(),
+                    TEXT_MUTED,
+                    0.0,
+                    Some(SETTING_DESC_H),
                     inner_w,
-                    "Đặt lại tất cả",
-                    reset_desc,
+                    usize::MAX,
                 );
-                let label = "Đặt lại tất cả";
-                let lw = theme::measure_text(&rp, label, 14.0, theme::semibold()).x;
-                // Full width of the text column, like "Xóa cache" above.
-                let btn = Rect::from_min_size(
-                    Pos2::new(row.left() + 18.0, row.top() + 16.0 + used + 10.0),
-                    Vec2::new(inner_w, 42.0),
+                rp.galley(
+                    Pos2::new(row.left() + 18.0, cache_btn.bottom() + 10.0),
+                    g,
+                    TEXT_MUTED,
                 );
-                let hov = enabled && ctx.pointer_hover_pos().map(|q| btn.contains(q)).unwrap_or(false);
-                let bg = if hov {
-                    Color32::from_rgb(0xfd, 0x2d, 0x2d)
-                } else {
-                    Color32::from_rgba_unmultiplied(0xec, 0x5a, 0x4a, 0xef)
-                };
-                rp.rect_filled(btn, theme::cr(8.0), bg);
-                let sx = btn.center().x - (13.0 + 7.0 + lw) / 2.0;
-                icons.draw_centered(
-                    &rp,
-                    "delete",
-                    Pos2::new(sx + 6.5, btn.center().y),
-                    13.0,
-                    Color32::from_rgb(0xf0, 0xf0, 0xf0),
-                );
-                theme::text_al(
-                    &rp,
-                    Pos2::new(sx + 13.0 + 7.0, btn.center().y),
-                    label,
-                    13.0,
-                    theme::semibold(),
-                    Color32::from_rgb(0xf0, 0xf0, 0xf0),
-                    Align2::LEFT_CENTER,
-                );
-                let r = interactive(ui, btn, "reset_all_btn", Sense::click());
-                cursor_if(&ctx, hov, enabled);
-                if enabled && r.clicked() {
-                    actions.push(Action::ResetAll);
-                }
             }
             list_gap(ui, 12.0);
 
