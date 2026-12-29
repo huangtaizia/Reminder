@@ -1,0 +1,91 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod autostart;
+mod editor;
+mod icons;
+mod model;
+mod popup;
+mod scheduler;
+mod store;
+mod theme;
+mod updater;
+
+use eframe::egui;
+use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+/// winit registers its window class without a background brush. With DWM
+/// blur-behind (used for transparent windows), the GDI-painted background of
+/// the redirection surface is composited as-is; making it black lets the
+/// transparent popup show the desktop/other windows behind it.
+fn init_transparent_window_class(cc: &eframe::CreationContext<'_>) {
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SetClassLongPtrW, GCLP_HBRBACKGROUND};
+        let brush = GetStockObject(BLACK_BRUSH);
+        SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+    }
+}
+
+fn main() -> eframe::Result {
+    let state = store::read_state();
+    let force_minimized = autostart::has_arg("--minimized");
+    let launched_by_autostart = if autostart::has_arg("--autostart") {
+        true
+    } else {
+        // Windows may occasionally launch packaged apps at login without preserving
+        // custom args. Treat launches early after OS boot as startup launches.
+        state.settings.run_on_startup
+            && state.settings.start_minimized
+            && std::env::args().count() <= 1
+            && autostart::os_uptime_secs() <= 180
+    };
+    let should_start_hidden = force_minimized || (launched_by_autostart && state.settings.start_minimized);
+
+    let icon = app::load_window_icon();
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Reminder")
+        .with_inner_size([1420.0, 840.0])
+        .with_min_inner_size([1360.0, 840.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_transparent(true)
+        .with_visible(!should_start_hidden)
+        .with_icon(icon);
+
+    // Use DirectX 12 with a DirectComposition presentation surface so
+    // transparent viewports (the reminder popup) keep their alpha channel.
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    wgpu_setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+    wgpu_setup
+        .instance_descriptor
+        .backend_options
+        .dx12
+        .presentation_system = eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
+
+    let options = eframe::NativeOptions {
+        viewport,
+        wgpu_options: eframe::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Reminder",
+        options,
+        Box::new(move |cc| {
+            init_transparent_window_class(cc);
+            let app = app::ReminderApp::new(cc, should_start_hidden);
+            Ok(Box::new(app) as Box<dyn eframe::App>)
+        }),
+    )
+}

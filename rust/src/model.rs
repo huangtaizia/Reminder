@@ -1,0 +1,260 @@
+use serde::{Deserialize, Serialize};
+
+pub type Id = String;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FixedRepeat {
+    Daily,
+    Once,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ReminderSchedule {
+    #[serde(rename_all = "camelCase")]
+    Interval { interval_ms: i64 },
+    #[serde(rename_all = "camelCase")]
+    FixedDaily {
+        hour: i64,
+        minute: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat: Option<FixedRepeat>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        once_at: Option<i64>,
+    },
+    #[serde(rename_all = "camelCase")]
+    WindowedInterval {
+        interval_ms: i64,
+        start_hour: i64,
+        start_minute: i64,
+        end_hour: i64,
+        end_minute: i64,
+        #[serde(default)]
+        weekdays: Vec<i64>,
+        #[serde(default)]
+        repeat: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        once_at: Option<i64>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderConfig {
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub message: String,
+    pub display_ms: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Reminder {
+    pub id: Id,
+    pub created_at: i64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub schedule: ReminderSchedule,
+    pub config: ReminderConfig,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Reminder {
+    pub fn is_fixed_once(&self) -> bool {
+        matches!(
+            &self.schedule,
+            ReminderSchedule::FixedDaily {
+                repeat: Some(FixedRepeat::Once),
+                ..
+            }
+        )
+    }
+
+    pub fn is_windowed_once(&self) -> bool {
+        matches!(&self.schedule, ReminderSchedule::WindowedInterval { repeat: false, .. })
+    }
+
+    pub fn is_one_shot(&self) -> bool {
+        self.is_fixed_once() || self.is_windowed_once()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default = "default_true")]
+    pub dark_mode: bool,
+    #[serde(default)]
+    pub run_on_startup: bool,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub master_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dark_mode: true,
+            run_on_startup: false,
+            start_minimized: false,
+            master_enabled: false,
+            last_version: None,
+        }
+    }
+}
+
+/// Partial settings patch (only present fields are updated).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_on_startup: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_minimized: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_version: Option<String>,
+}
+
+impl AppSettings {
+    pub fn apply(&mut self, patch: &SettingsPatch) {
+        if let Some(v) = patch.dark_mode {
+            self.dark_mode = v;
+        }
+        if let Some(v) = patch.run_on_startup {
+            self.run_on_startup = v;
+        }
+        if let Some(v) = patch.start_minimized {
+            self.start_minimized = v;
+        }
+        if let Some(v) = patch.master_enabled {
+            self.master_enabled = v;
+        }
+        if let Some(v) = &patch.last_version {
+            self.last_version = Some(v.clone());
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedState {
+    pub version: i64,
+    #[serde(default)]
+    pub settings: AppSettings,
+    #[serde(default)]
+    pub reminders: Vec<Reminder>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            settings: AppSettings::default(),
+            reminders: Vec::new(),
+        }
+    }
+}
+
+/// Input payload for creating/updating a reminder.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    pub schedule: ReminderSchedule,
+    pub config: ReminderConfig,
+}
+
+// ── Update models ───────────────────────────────────────────────────────────
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableExeAsset {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsAssets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_exe: Option<PortableExeAsset>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateManifest {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_lines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<WindowsAssets>,
+}
+
+impl UpdateManifest {
+    pub fn note_lines(&self) -> Vec<String> {
+        if let Some(lines) = &self.notes_lines {
+            if !lines.is_empty() {
+                return lines.clone();
+            }
+        }
+        if let Some(notes) = &self.notes {
+            if !notes.trim().is_empty() {
+                return notes
+                    .trim()
+                    .split('\n')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn download_url(&self) -> Option<String> {
+        self.windows
+            .as_ref()
+            .and_then(|w| w.portable_exe.as_ref())
+            .map(|p| p.url.trim().to_string())
+            .filter(|u| !u.is_empty())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateCheckResult {
+    Latest {
+        current_version: String,
+        latest_version: String,
+    },
+    Available {
+        current_version: String,
+        latest_version: String,
+        manifest: UpdateManifest,
+    },
+    Error {
+        error: String,
+    },
+}
