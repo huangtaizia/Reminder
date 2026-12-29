@@ -152,10 +152,26 @@ Môi trường kiểm: WSL2 Ubuntu, **không có desktop Linux thật**. Toàn b
 
 **Chưa kiểm chứng (cần VM/desktop Linux thật; các mục “Chưa kiểm chứng” ở Phase 2/3a/4 vẫn mở):** GNOME Xorg (mutter), KDE X11 (KWin), Xfce thật; **đa màn hình** (overlay phủ cả virtual screen, thẻ căn giữa màn chính, chuột đi giữa các màn) và **HiDPI**/DPI hỗn hợp; Win+D; tray với host thật (icon, click, menu, dock/taskbar ghép icon theo `.desktop`) trên X11 lẫn Wayland; `xdg-open` thật; Wayland trên compositor thật (Mutter/KWin: mức luôn nổi, focus, đóng bằng Esc); popup Windows trên desktop thật (nhánh code giữ nguyên, chỉ build + unit test).
 
-## Phase 6 — Đóng gói (tùy chọn, +0,5–1 ngày) — chưa làm
+## Phase 6 — Đóng gói `.deb` — **xong phần kiểm được trong WSL2**
 
-- Tạo AppImage hoặc `.deb` (script cài + `.desktop` + icon hicolor đã có ở Phase 2: `rust/packaging/linux/install.sh`).
+- Tạo `.deb` bằng `rust/packaging/linux/build-deb.sh` (script cài + `.desktop` + icon hicolor của Phase 2 vẫn giữ nguyên để cài tay).
 - Auto-update Linux để sau, cần thiết kế riêng.
+
+**Đã làm:**
+
+- `build-deb.sh` build release rồi đóng gói bằng `fakeroot dpkg-deb --root-owner-group` (không cần root) thành `target/dist/reminder_<phiên bản>-1_amd64.deb`; phiên bản và mô tả lấy từ `Cargo.toml`, `Maintainer` từ tác giả commit cuối (`DEB_MAINTAINER` ghi đè), mức glibc thấp nhất đọc từ phiên bản symbol của chính binary (`objdump`) nên `Depends` luôn khớp bản build.
+- Gói gồm `/usr/bin/reminder`, `com.hhv.reminder.desktop`, 11 icon hicolor, `/usr/share/doc/reminder/` (`copyright`, `THIRD-PARTY-NOTICES.gz`, `changelog.Debian.gz`) và `DEBIAN/{control, md5sums, postinst, postrm}`; `postinst`/`postrm` làm mới cache menu/icon khi có công cụ, và ghi vào đúng root khi dpkg chạy không chroot (`DPKG_ROOT`).
+- `Depends`: `libc6 (>= …)` và các thư viện app nạp lúc chạy bằng `dlopen` chứ không link (`libxcb1`, `libx11-6`, `libxcursor1`, `libxi6`, `libxkbcommon-x11-0`, `libwayland-client0`, `libwayland-cursor0`, `libwayland-egl1`, `libfontconfig1`, `libegl1`, `libvulkan1`); `Recommends: mesa-vulkan-drivers`.
+- Giấy phép: `deb/copyright` (định dạng Debian) ghi Apache-2.0 cho mã nguồn — lấy theo file `LICENSE` trên nhánh `main`; **nhánh `dev` chưa có `LICENSE` và `package.json` vẫn ghi ISC, cần người chủ repo quyết định lại**. Noto Sans (OFL-1.1) và `tray-icon` vendored (MIT/Apache-2.0) có đủ văn bản. `deb/third_party.py` sinh `THIRD-PARTY-NOTICES` liệt kê 309 crate được link vào binary cùng 204 văn bản giấy phép (mỗi văn bản chỉ in một lần).
+- Mức glibc: build thường bằng toolchain của Ubuntu 26.04 → `libc6 (>= 2.43)`, chỉ cài được trên distro có glibc cùng thế hệ trở lên. `--glibc 2.31` (cần `cargo-zigbuild` + `zig` trong `PATH`; trong WSL đặt ở `~/.cache/reminder-zig`, không cài vào hệ thống) → `libc6 (>= 2.30)`, cài được trên Debian 11 / Ubuntu 20.04 trở lên. Thư mục `rust/.gitattributes` giữ LF cho `*.sh`, `*.desktop` và các file trong `deb/`, vì checkout Windows với `core.autocrlf` sẽ làm hỏng script và `postinst`.
+
+**Trạng thái kiểm (`debcheck.sh`, dùng binary release nằm trong gói, cả hai biến thể trừ khi ghi khác):**
+
+- Metadata gói, quyền file (755 cho script và binary, 644 cho file thường), 16 file khớp `md5sums`, `desktop-file-validate` không báo lỗi.
+- Cài giả lập vào thư mục tạm bằng `fakeroot dpkg --instdir --admindir` (WSL không có sudo): unpack → configure (`postinst` chạy, ghi `mimeinfo.cache` và icon cache vào root vừa cài) → remove → purge; trạng thái trong database dpkg đúng ở từng bước, file biến mất sau remove/purge. `apt-get install -s` giải được phụ thuộc trên Ubuntu 26.04.
+- Binary trong gói chạy trên Xvfb/openbox: popup phủ 1920×1200, `WM_CLASS` đúng, luôn trên cùng, Alt+F4 không đóng, Esc đóng và ghi `state.json`; trên weston: popup hiện bằng một tiến trình helper rồi thoát sau Esc. Không lỗi trong log.
+- Bản `--glibc 2.31`: kiểm tra cập nhật lúc khởi động đi qua HTTPS tới GitHub API và trả về "phiên bản mới nhất 2.0.0" → TLS (aws-lc-rs build bằng zig) hoạt động.
+- Chưa kiểm: `apt install`/`dpkg -i` thật trên desktop (cần root), cài trên Debian 11/Ubuntu 20.04 thật, nâng cấp giữa hai bản gói, lintian, icon/menu hiển thị trong desktop thật, AppImage.
 
 ---
 

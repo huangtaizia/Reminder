@@ -1,0 +1,5 @@
+# These files run in WSL/Linux or go into the .deb, so they must keep LF line
+# endings in a Windows checkout as well (core.autocrlf would make them CRLF).
+*.sh text eol=lf
+*.desktop text eol=lf
+packaging/linux/deb/* text eol=lf

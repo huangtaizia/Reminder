@@ -38,6 +38,39 @@ packaging/linux/install.sh                      # -> ~/.local
 sudo packaging/linux/install.sh target/release/reminder /usr/local
 ```
 
+Or build a `.deb`:
+
+```sh
+sudo apt install dpkg-dev binutils fakeroot
+packaging/linux/build-deb.sh
+```
+
+This builds the release binary and packs it into
+`target/dist/reminder_<version>-1_amd64.deb`: the binary in `/usr/bin`, the
+menu entry, the hicolor icons, the licence files under
+`/usr/share/doc/reminder` and the Debian control files. Install it with
+`sudo apt install ./reminder_…_amd64.deb` (or `dpkg -i`). It depends on
+`libc6` for the glibc it was linked against and on the libraries the app
+loads at run time (X11, Wayland, EGL, Vulkan, fontconfig); Mesa's Vulkan
+drivers are only a recommendation. `DEB_MAINTAINER` overrides the
+Maintainer field (default: the author of the last commit).
+
+A normal build needs the glibc of the machine that built it (Ubuntu 26.04:
+2.43), so such a package does not install on older distributions. To link
+against an older glibc, install [cargo-zigbuild] and a `zig` binary, put both
+in `PATH` and build with:
+
+```sh
+packaging/linux/build-deb.sh --glibc 2.31   # Debian 11 / Ubuntu 20.04 and newer
+```
+
+Checked in WSL only: the package was unpacked and configured into a scratch
+root with `dpkg --instdir` (no root there) and the binary from the package
+ran the X11 and Wayland popup checks; a real `apt install` on a desktop is
+still unverified (`PLAN_LINUX.md`).
+
+[cargo-zigbuild]: https://github.com/rust-cross/cargo-zigbuild
+
 - Fonts: Noto Sans is bundled (SIL OFL, licence in `assets/fonts/OFL.txt`) so
   Vietnamese text renders the same on every machine.
 - Tray: uses the StatusNotifierItem (D-Bus) protocol, so it needs a desktop
