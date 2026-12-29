@@ -35,6 +35,8 @@ windows-sys = { version = "0.101", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 x11rb = { version = "0.13", features = ["randr"] }
+# Already in the tree through ksni; used directly to probe for a tray host.
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
 
 [profile.release]
 lto = "thin"

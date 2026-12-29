@@ -30,16 +30,30 @@ cargo build --release
 
 Executable: `target/release/reminder`
 
+Install the binary together with its menu entry and icons (user prefix by
+default; pass another prefix such as `/usr/local` as the second argument):
+
+```sh
+packaging/linux/install.sh                      # -> ~/.local
+sudo packaging/linux/install.sh target/release/reminder /usr/local
+```
+
 - Fonts: Noto Sans is bundled (SIL OFL, licence in `assets/fonts/OFL.txt`) so
   Vietnamese text renders the same on every machine.
-- Tray: uses the StatusNotifierItem (D-Bus) protocol and needs a desktop
-  environment that provides a tray host.
-- The reminder popup overlay, tray and packaging for Linux are still being
-  ported; see `PLAN_LINUX.md` for the status of each phase.
+- Tray: uses the StatusNotifierItem (D-Bus) protocol, so it needs a desktop
+  environment that provides a tray host (KDE, Xfce, GNOME with an extension,
+  ...). When no tray host is registered, the app keeps its window visible
+  (`--minimized` has no effect), shows no tray icon and the close dialog only
+  offers quitting.
+- Desktop integration: the window reports `com.hhv.reminder` as its X11
+  `WM_CLASS` class / Wayland app id, matching
+  `packaging/linux/com.hhv.reminder.desktop` and the installed hicolor icons.
+- The reminder popup overlay for Linux is still being ported; see
+  `PLAN_LINUX.md` for the status of each phase.
 
 ## Supported arguments
 
-- `--minimized` — start hidden in the system tray.
+- `--minimized` — start hidden in the system tray (needs a tray host on Linux).
 - `--autostart` — launch path used by the autostart entry (Windows Run key or
   Linux `~/.config/autostart/com.hhv.reminder.desktop`); starts hidden when
   `startMinimized` is enabled.

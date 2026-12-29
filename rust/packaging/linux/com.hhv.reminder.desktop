@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Reminder
+GenericName=Reminder
+Comment=Lên lịch nhắc nhở với cửa sổ pop-up toàn màn hình
+Comment[en]=Schedule reminders with full-screen pop-ups
+Exec=reminder
+Icon=com.hhv.reminder
+Terminal=false
+Categories=Utility;Clock;
+# egui-winit maps the egui app id to the X11 WM_CLASS class and the Wayland
+# app_id; this must equal the base name of this file.
+StartupWMClass=com.hhv.reminder
+StartupNotify=false

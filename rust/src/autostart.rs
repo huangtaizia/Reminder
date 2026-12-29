@@ -112,6 +112,7 @@ mod platform {
              Type=Application\n\
              Name=Reminder\n\
              Comment=Reminder scheduler\n\
+             Icon=com.hhv.reminder\n\
              Exec={exec}\n\
              StartupNotify=false\n\
              X-GNOME-Autostart-enabled=true\n"

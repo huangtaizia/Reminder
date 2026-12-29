@@ -9,9 +9,14 @@ mod popup;
 mod scheduler;
 mod store;
 mod theme;
+mod tray_support;
 mod updater;
 
 use eframe::egui;
+
+/// Desktop integration id: X11 `WM_CLASS` class / Wayland app id, the base
+/// name of the `.desktop` file and of the hicolor icons.
+pub const APP_ID: &str = "com.hhv.reminder";
 
 /// winit registers its window class without a background brush. With DWM
 /// blur-behind (used for transparent windows), the GDI-painted background of
@@ -80,7 +85,10 @@ fn main() -> eframe::Result {
             && std::env::args().count() <= 1
             && autostart::os_uptime_secs() <= 180
     };
-    let should_start_hidden = force_minimized || (launched_by_autostart && state.settings.start_minimized);
+    // Without a tray host there would be no way back from a hidden window.
+    let tray_available = tray_support::host_available();
+    let should_start_hidden =
+        (force_minimized || (launched_by_autostart && state.settings.start_minimized)) && tray_available;
 
     let icon = app::load_window_icon();
     let viewport = egui::ViewportBuilder::default()
@@ -92,6 +100,11 @@ fn main() -> eframe::Result {
         .with_transparent(true)
         .with_visible(!should_start_hidden)
         .with_icon(icon);
+    // On Linux egui-winit maps the app id to the X11 WM_CLASS class and the
+    // Wayland app_id; desktop environments match those against the name of
+    // the .desktop file (packaging/linux/com.hhv.reminder.desktop).
+    #[cfg(target_os = "linux")]
+    let viewport = viewport.with_app_id(APP_ID);
 
     let options = native_options(viewport);
 
@@ -100,7 +113,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             init_transparent_window_class(cc);
-            let app = app::ReminderApp::new(cc, should_start_hidden);
+            let app = app::ReminderApp::new(cc, should_start_hidden, tray_available);
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )

@@ -379,6 +379,10 @@ pub fn render_popup(ctx: &egui::Context, popup: &mut PopupState, icons: &IconSet
         .with_resizable(false)
         .with_active(true)
         .with_taskbar(true);
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.with_app_id(crate::APP_ID);
+    }
     match overlay::viewport_rect(ctx.pixels_per_point()) {
         Some((pos, size)) => {
             builder = builder

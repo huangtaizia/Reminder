@@ -81,6 +81,9 @@ pub struct ReminderApp {
     tray_created: bool,
     auto_update_started: bool,
     tray: Option<TrayIcon>,
+    /// Whether a tray icon can be shown and clicked this session (see
+    /// `crate::tray_support`). When false the window is never hidden to tray.
+    tray_available: bool,
     popup: PopupState,
     root_visible: bool,
     quitting: bool,
@@ -114,7 +117,7 @@ pub fn load_window_icon() -> Arc<egui::IconData> {
 }
 
 impl ReminderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, tray_available: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         if start_hidden {
@@ -164,6 +167,7 @@ impl ReminderApp {
             tray_created: false,
             auto_update_started: false,
             tray: None,
+            tray_available,
             popup: PopupState::default(),
             root_visible: !start_hidden,
             quitting: false,
@@ -254,6 +258,11 @@ impl ReminderApp {
     }
 
     fn create_tray(&mut self) {
+        if !self.tray_available {
+            // No tray host (e.g. plain GNOME): keep the window reachable instead.
+            eprintln!("[Reminder] no system tray host; running without a tray icon");
+            return;
+        }
         let menu = Menu::new();
         let open = MenuItem::with_id(
             "tray-open",
@@ -271,10 +280,16 @@ impl ReminderApp {
         let _ = menu.append_items(&[&open, &sep, &quit]);
 
         let icon_bytes: &[u8] = include_bytes!("../../public/tray.png");
+        // Windows draws tray icons at 16-24 px; StatusNotifierItem hosts
+        // (Linux) scale the pixmap to their panel, so give them a sharper source.
+        let icon_size = if cfg!(target_os = "linux") { 32 } else { 20 };
         let icon = image::load_from_memory(icon_bytes)
-            .map(|img| img.resize_exact(20, 20, image::imageops::FilterType::Lanczos3).to_rgba8())
+            .map(|img| {
+                img.resize_exact(icon_size, icon_size, image::imageops::FilterType::Lanczos3)
+                    .to_rgba8()
+            })
             .ok()
-            .and_then(|rgba| Icon::from_rgba(rgba.into_raw(), 20, 20).ok());
+            .and_then(|rgba| Icon::from_rgba(rgba.into_raw(), icon_size, icon_size).ok());
 
         let mut builder = TrayIconBuilder::new()
             .with_id("reminder-tray")
@@ -306,6 +321,15 @@ impl ReminderApp {
                     _ => {}
                 },
                 TrayEvent::Icon(TrayIconEvent::DoubleClick { .. }) => {
+                    self.show_main_window(ctx);
+                }
+                // KSNI hosts only report "Activate" for a left click (there is no
+                // double-click event on Linux), so a single left click opens.
+                #[cfg(target_os = "linux")]
+                TrayEvent::Icon(TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                }) => {
                     self.show_main_window(ctx);
                 }
                 TrayEvent::Icon(_) => {}
@@ -483,8 +507,14 @@ impl ReminderApp {
                 }
                 Action::CloseToTray => {
                     self.close_dialog = false;
-                    self.root_visible = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    if self.tray_available {
+                        self.root_visible = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                    } else {
+                        // Without a tray icon there would be no way back.
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                     ctx.request_repaint();
                 }
                 Action::CloseQuit => {
@@ -632,7 +662,7 @@ impl eframe::App for ReminderApp {
 
             if self.close_dialog {
                 let mut modal_actions = Vec::new();
-                render_close_dialog(&ctx, screen, &self.icons, &mut modal_actions);
+                render_close_dialog(&ctx, screen, &self.icons, self.tray_available, &mut modal_actions);
                 self.apply_actions(&ctx, modal_actions);
             }
             if self.update_open {
@@ -3063,13 +3093,17 @@ fn render_settings(
             // ── Hệ thống ──
             section_label(ui, "Hệ thống");
             list_top_pad(ui);
-            let desc_run = "Tự động mở khi bật máy tính";
+            let (run_title, desc_run) = if cfg!(windows) {
+                ("Chạy khi khởi động Windows", "Tự động mở khi bật máy tính")
+            } else {
+                ("Chạy khi đăng nhập", "Tự động mở khi đăng nhập vào máy tính")
+            };
             let desc_min = "Ẩn cửa sổ khi khởi động, chạy dưới tray";
             let info_h = SETTING_TITLE_H + 3.0 + SETTING_DESC_H;
             let toggle_row_h = 16.0 + info_h + 16.0;
             for (i, (title, desc, value, salt, action_kind)) in [
                 (
-                    "Chạy khi khởi động Windows",
+                    run_title,
                     desc_run,
                     settings.run_on_startup,
                     "setting_run",
@@ -3309,7 +3343,7 @@ fn draw_galley(p: &Painter, pos: Pos2, g: Arc<Galley>, fallback: Color32) {
     p.galley(pos, g, fallback);
 }
 
-fn render_close_dialog(ctx: &Context, screen: Rect, icons: &IconSet, actions: &mut Vec<Action>) {
+fn render_close_dialog(ctx: &Context, screen: Rect, icons: &IconSet, tray_available: bool, actions: &mut Vec<Action>) {
     let p0 = Painter::new(ctx.clone(), LayerId::new(Order::Foreground, Id::unique("close_dialog_premeasure")), screen);
     let card_w = 420.0_f32.min(screen.width() - 32.0);
     let inner_w = (card_w - 56.0).max(60.0);
@@ -3338,7 +3372,7 @@ fn render_close_dialog(ctx: &Context, screen: Rect, icons: &IconSet, actions: &m
     );
     let header_h = title_g.size().y + 6.0 + sub_g.size().y;
     let opt_h = 74.0_f32;
-    let opts_h = opt_h * 2.0 + 10.0;
+    let opts_h = if tray_available { opt_h * 2.0 + 10.0 } else { opt_h };
     let card_h = 32.0 + header_h + 20.0 + 1.0 + 20.0 + opts_h + 20.0 + 40.0 + 24.0;
     let card = Rect::from_center_size(screen.center(), Vec2::new(card_w, card_h));
 
@@ -3370,32 +3404,34 @@ fn render_close_dialog(ctx: &Context, screen: Rect, icons: &IconSet, actions: &m
         p.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, 1.0)), 0.0, theme::rgba(173, 198, 255, 20));
         y += 1.0 + 20.0;
 
-        // Option 1: run in tray.
-        let opt1 = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, opt_h));
-        let h1 = ptr.map(|q| opt1.contains(q)).unwrap_or(false);
-        p.rect_filled(opt1, theme::cr(12.0), Color32::from_rgb(0x22, 0x2a, 0x3d));
-        p.rect_stroke(
-            opt1,
-            theme::cr(12.0),
-            Stroke::new(1.0, if h1 { theme::rgba(173, 198, 255, 89) } else { Color32::from_rgb(0x42, 0x47, 0x54) }),
-            egui::StrokeKind::Inside,
-        );
-        let tile1 = Rect::from_min_size(Pos2::new(opt1.left() + 19.0, opt1.center().y - 20.0), Vec2::splat(40.0));
-        p.rect_filled(tile1, theme::cr(10.0), theme::rgba(110, 231, 183, 26));
-        icons.draw_centered(&p, "folder2", tile1.center(), 20.0, GREEN);
-        let tx = tile1.right() + 16.0;
-        let tb_top = opt1.center().y - (19.0 + 3.0 + 17.5) / 2.0;
-        theme::text_al(&p, Pos2::new(tx, tb_top), "Chạy dưới khay hệ thống", 14.0, theme::semibold(), TEXT, Align2::LEFT_TOP);
-        theme::text_al(&p, Pos2::new(tx, tb_top + 22.0), "Vẫn hoạt động và nhắc nhở bình thường", 13.0, theme::regular(), theme::rgba(173, 198, 255, 115), Align2::LEFT_TOP);
-        let r1 = ui.interact(opt1, Id::unique("close_opt_tray"), Sense::click());
-        if h1 {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if r1.clicked() {
-            actions.push(Action::CloseToTray);
+        // Option 1: run in tray (only when there is a tray to run in).
+        if tray_available {
+            let opt1 = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, opt_h));
+            let h1 = ptr.map(|q| opt1.contains(q)).unwrap_or(false);
+            p.rect_filled(opt1, theme::cr(12.0), Color32::from_rgb(0x22, 0x2a, 0x3d));
+            p.rect_stroke(
+                opt1,
+                theme::cr(12.0),
+                Stroke::new(1.0, if h1 { theme::rgba(173, 198, 255, 89) } else { Color32::from_rgb(0x42, 0x47, 0x54) }),
+                egui::StrokeKind::Inside,
+            );
+            let tile1 = Rect::from_min_size(Pos2::new(opt1.left() + 19.0, opt1.center().y - 20.0), Vec2::splat(40.0));
+            p.rect_filled(tile1, theme::cr(10.0), theme::rgba(110, 231, 183, 26));
+            icons.draw_centered(&p, "folder2", tile1.center(), 20.0, GREEN);
+            let tx = tile1.right() + 16.0;
+            let tb_top = opt1.center().y - (19.0 + 3.0 + 17.5) / 2.0;
+            theme::text_al(&p, Pos2::new(tx, tb_top), "Chạy dưới khay hệ thống", 14.0, theme::semibold(), TEXT, Align2::LEFT_TOP);
+            theme::text_al(&p, Pos2::new(tx, tb_top + 22.0), "Vẫn hoạt động và nhắc nhở bình thường", 13.0, theme::regular(), theme::rgba(173, 198, 255, 115), Align2::LEFT_TOP);
+            let r1 = ui.interact(opt1, Id::unique("close_opt_tray"), Sense::click());
+            if h1 {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if r1.clicked() {
+                actions.push(Action::CloseToTray);
+            }
+            y += opt_h + 10.0;
         }
 
-        y += opt_h + 10.0;
         // Option 2: quit.
         let opt2 = Rect::from_min_size(Pos2::new(x, y), Vec2::new(inner_w, opt_h));
         let h2 = ptr.map(|q| opt2.contains(q)).unwrap_or(false);

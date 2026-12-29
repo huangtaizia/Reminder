@@ -39,6 +39,16 @@
 - Thêm `rust/packaging/linux/com.hhv.reminder.desktop`; xác minh `WM_CLASS` thực tế bằng `xprop` rồi đặt `StartupWMClass`.
 - Đổi nhãn “Chạy khi khởi động Windows” thành nhãn phù hợp Linux (hoặc động theo OS).
 
+**Trạng thái (Phase 2 — xong phần code, commit riêng):**
+
+- `rust/src/tray_support.rs`: dò tray host lúc khởi động qua D-Bus session bus (`org.kde.StatusNotifierWatcher` + property `IsStatusNotifierHostRegistered`, chờ tối đa 3 s trên thread riêng). Không có host (GNOME mặc định, WSLg…) → không tạo tray, **không ẩn cửa sổ** lúc khởi động (kể cả `--minimized`/`--autostart` + `startMinimized`), hộp thoại đóng chỉ còn “Thoát hoàn toàn”. Windows luôn có tray.
+- Tray Linux: click **trái** = mở cửa sổ (KSNI không có DoubleClick; Windows giữ DoubleClick); icon tray 32 px trên Linux (20 px trên Windows).
+- `app_id` = `com.hhv.reminder` (`ViewportBuilder::with_app_id`, chỉ áp dụng trên Linux — Windows không đổi để không làm đổi vị trí file persistence của eframe): egui-winit chuyển thành `WM_CLASS` class trên X11 và `app_id` trên Wayland, khớp tên file `.desktop` (`StartupWMClass=com.hhv.reminder`). Áp dụng cho cả cửa sổ chính và viewport popup.
+- `rust/packaging/linux/`: `com.hhv.reminder.desktop`, `install.sh` (cài binary + `.desktop` + icon vào `~/.local` mặc định, hoặc prefix tùy ý), `icons/hicolor/{16…512}/apps/com.hhv.reminder.png` (sinh lại bằng `cargo run --example gen_hicolor_icons`). Entry autostart có `Icon=com.hhv.reminder`.
+- Nhãn setting động theo OS: Linux “Chạy khi đăng nhập”.
+- Đã kiểm chứng trong WSLg (có D-Bus session bus, **không** có StatusNotifierItem host): build debug/release 0 warning; log “no system tray host”; `--minimized` không ẩn cửa sổ; `xprop` cho `WM_CLASS(STRING) = "", "com.hhv.reminder"` và `_NET_WM_ICON` 128×128; `desktop-file-validate` pass cho cả `.desktop` mẫu lẫn entry autostart; `install.sh` ghi `Exec=` escape đúng với prefix chứa khoảng trắng và `$`.
+- **Chưa kiểm chứng — cần desktop Linux thật (Phase 5):** tray icon hiển thị và click trái/menu “Mở Reminder”/“Thoát” hoạt động; dock/taskbar ghép icon theo `.desktop` (X11 và Wayland); giao diện hộp thoại đóng 1/2 lựa chọn (chỉ kiểm tra bằng logic và build, chưa chụp được ảnh).
+
 ## Phase 3a — Technical spike overlay X11 (~0,5–1 ngày, bắt buộc trước Phase 3)
 
 Chứng minh trên GNOME Xorg, KDE X11, Xfce trước khi viết logic hoàn chỉnh. Chọn một trong hai hướng:
@@ -81,7 +91,7 @@ Kết quả spike phải trả lời: WM nào giữ được topmost, grab keybo
 
 ## Phase 6 — Đóng gói (tùy chọn, +0,5–1 ngày)
 
-- Tạo AppImage hoặc `.deb` + `.desktop` + icon + script cài đặt.
+- Tạo AppImage hoặc `.deb` (script cài + `.desktop` + icon hicolor đã có ở Phase 2: `rust/packaging/linux/install.sh`).
 - Auto-update Linux để sau, cần thiết kế riêng.
 
 ---
