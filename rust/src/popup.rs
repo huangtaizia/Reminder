@@ -11,6 +11,7 @@ use egui::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const POPUP_MIN_MS: i64 = 60_000;
 pub const POPUP_MAX_MS: i64 = 86_400_000;
@@ -145,8 +146,10 @@ mod overlay {
 
     /// Keep the popup above every other window, sized to the entire virtual
     /// desktop (all monitors), and re-claim the foreground if the user tries to
-    /// switch away (Alt+Tab, Win+D, clicking another app, etc.).
-    pub fn enforce_popup() {
+    /// switch away (Alt+Tab, Win+D, clicking another app, etc.). Returns true
+    /// while the popup still has to be shown (never here: it is mapped by its
+    /// first frame already, see `popup::render_popup` on X11).
+    pub fn enforce_popup() -> bool {
         let mut search = Search {
             pid: unsafe { GetCurrentProcessId() },
             hwnd: None,
@@ -161,7 +164,7 @@ mod overlay {
             EnumWindows(Some(enum_proc), &mut search as *mut Search as LPARAM);
         }
         let Some(hwnd) = search.hwnd else {
-            return;
+            return false;
         };
         unsafe {
             if IsIconic(hwnd) != 0 {
@@ -213,13 +216,17 @@ mod overlay {
                 force_foreground(hwnd);
             }
         }
+        false
     }
 }
 
-/// Popup plumbing on X11 (Linux): the popup stays a window-manager-managed
-/// window (it keeps `_NET_WM_STATE_ABOVE`), sized to the whole virtual screen
-/// and re-raised/re-focused while shown. Input stays inside the popup like on
-/// Windows:
+/// Popup plumbing on X11 (Linux): the popup is an *override-redirect* window
+/// sized to the whole virtual screen, created unmapped and mapped once its
+/// first frame has been drawn (see `popup::render_popup`). No window manager
+/// manages it, so none can move it, resize it, decorate it or turn it into a
+/// fullscreen window of the monitor it mostly covers (which made the dim
+/// flicker on the other monitors and put the card off the primary one).
+/// Input stays inside the popup like on Windows:
 ///
 /// * Keyboard: this connection takes an *active* keyboard grab, so the WM's
 ///   passive hotkey grabs (Alt+Tab, Alt+F4, ...) cannot fire and no key event
@@ -231,29 +238,104 @@ mod overlay {
 ///   popup covers every monitor, so the cursor stays free to move on the
 ///   whole virtual desktop while clicks cannot reach other windows.
 ///
+/// Nothing keeps an override-redirect window on top either, so the root
+/// window is watched for other top-level windows being mapped or restacked,
+/// and the popup is raised again when that happens.
+///
 /// egui does not expose the native handle of a child viewport, so the popup
 /// window is located on the X server by `_NET_WM_PID`, its title and by
 /// exclusion of the main window (registered at startup).
 #[cfg(target_os = "linux")]
 mod overlay {
     use egui::{Pos2, Rect, Vec2};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::{Duration, Instant};
     use x11rb::connection::Connection as _;
     use x11rb::protocol::randr::{get_crtc_info, get_output_primary, get_screen_resources_current};
     use x11rb::protocol::xproto::{
-        Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _,
-        EventMask, GrabMode, GrabStatus, InputFocus, StackMode, Window, CLIENT_MESSAGE_EVENT,
+        Atom, AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, EventMask,
+        GrabMode, GrabStatus, InputFocus, MapState, StackMode, Window,
     };
+    use x11rb::errors::ReplyError;
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
     use x11rb::{CURRENT_TIME, NONE};
 
-    /// Re-assert the popup's stacking and geometry at most this often.
+    /// Re-assert the keyboard grab and the cached XID at most this often.
     const ASSERT_INTERVAL: Duration = Duration::from_millis(200);
     /// Wait before retrying a grab that another client holds right now.
     const GRAB_RETRY: Duration = Duration::from_millis(100);
+    /// Age of the cached monitor layout before RandR is asked again.
+    const LAYOUT_INTERVAL: Duration = Duration::from_millis(1000);
     const POPUP_TITLE: &str = "Reminder";
+
+    thread_local! {
+        /// The main window's XID, kept across X connections: the popup
+        /// search needs it (see `set_main_window`).
+        static MAIN_WINDOW: Cell<Window> = const { Cell::new(NONE) };
+    }
+
+    /// Monitor layout in root (physical pixel) coordinates.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Layout {
+        /// Bounding box of every active output.
+        virt: (i32, i32, u32, u32),
+        /// Center of the primary output.
+        primary: (i32, i32),
+    }
+
+    /// Bounding box of the active outputs (a zero-sized output is off).
+    fn bounds_of(outputs: &[(i32, i32, u32, u32)]) -> Option<(i32, i32, u32, u32)> {
+        let mut bounds: Option<(i32, i32, i32, i32)> = None;
+        for &(x, y, w, h) in outputs {
+            if w == 0 || h == 0 {
+                continue;
+            }
+            bounds = Some(match bounds {
+                None => (x, y, x + w as i32, y + h as i32),
+                Some((min_x, min_y, max_x, max_y)) => {
+                    (min_x.min(x), min_y.min(y), max_x.max(x + w as i32), max_y.max(y + h as i32))
+                }
+            });
+        }
+        bounds.and_then(|(x, y, right, bottom)| {
+            (right > x && bottom > y).then(|| (x, y, (right - x) as u32, (bottom - y) as u32))
+        })
+    }
+
+    fn center_of(rect: (i32, i32, u32, u32)) -> (i32, i32) {
+        (rect.0 + rect.2 as i32 / 2, rect.1 + rect.3 as i32 / 2)
+    }
+
+    impl Layout {
+        /// From the active outputs (rectangles in root coordinates), the
+        /// output at `primary_index` being the one RandR reports as primary.
+        /// With none active the whole `screen` is used.
+        fn from_outputs(
+            outputs: &[(i32, i32, u32, u32)],
+            primary_index: Option<usize>,
+            screen: Option<(u32, u32)>,
+        ) -> Option<Self> {
+            let virt = bounds_of(outputs).or_else(|| screen.map(|(w, h)| (0, 0, w, h)))?;
+            let active = |rect: &(i32, i32, u32, u32)| rect.2 != 0 && rect.3 != 0;
+            let primary = primary_index
+                .and_then(|i| outputs.get(i).copied())
+                .or_else(|| outputs.iter().copied().find(active))
+                .map(center_of)
+                .unwrap_or_else(|| center_of(virt));
+            Some(Layout { virt, primary })
+        }
+
+        /// `point` (root coordinates) relative to the virtual screen: 0..1
+        /// from its top-left corner.
+        fn relative(&self, point: (i32, i32)) -> (f32, f32) {
+            let (vx, vy, vw, vh) = self.virt;
+            (
+                ((point.0 - vx) as f32 / vw as f32).clamp(0.0, 1.0),
+                ((point.1 - vy) as f32 / vh as f32).clamp(0.0, 1.0),
+            )
+        }
+    }
 
     struct Session {
         conn: RustConnection,
@@ -261,14 +343,28 @@ mod overlay {
         atom_pid: Atom,
         atom_name: Atom,
         atom_utf8: Atom,
-        atom_active: Atom,
         /// Main window XID (0 if unknown): the popup search excludes it.
         main_window: Window,
         popup: Window,
         keyboard_grabbed: bool,
-        /// Virtual screen rectangle in root coordinates, refreshed every
-        /// `ASSERT_INTERVAL` (RandR round trips are not free).
-        virt_rect: Option<(i32, i32, u32, u32)>,
+        /// Monitor layout, refreshed at most every `LAYOUT_INTERVAL` (RandR
+        /// round trips are not free).
+        layout: Option<Layout>,
+        layout_at: Option<Instant>,
+        /// Another top-level window was mapped or restacked since the last
+        /// pass: the popup has to be raised again.
+        raise_needed: bool,
+        /// Structure events of the root are selected (only while a popup is
+        /// up, see `enforce`).
+        watching_root: bool,
+        /// The geometry of the popup was logged for this session.
+        reported: bool,
+        /// The pointer was confined to the popup in this session, and whether
+        /// that is due: one `CursorGrab` per session, asked for once the
+        /// window is viewable (every viewport command asks for an immediate
+        /// repaint, so it is not repeated on every frame).
+        cursor_confined: bool,
+        confine_cursor: bool,
         /// Set when a popup session ended: winit's idea of where the pointer
         /// is on the main window may be stale then (see `resync_pointer`).
         resync_pointer: bool,
@@ -283,6 +379,10 @@ mod overlay {
 
     thread_local! {
         static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+        /// Whether the popup window still has to be shown by its first frame
+        /// when there is no X connection to tell that it is mapped (see
+        /// `show_pending`).
+        static SHOW_PENDING: Cell<bool> = const { Cell::new(true) };
     }
 
     fn intern(conn: &RustConnection, name: &[u8]) -> Option<Atom> {
@@ -296,18 +396,23 @@ mod overlay {
             let atom_pid = intern(&conn, b"_NET_WM_PID")?;
             let atom_name = intern(&conn, b"_NET_WM_NAME")?;
             let atom_utf8 = intern(&conn, b"UTF8_STRING")?;
-            let atom_active = intern(&conn, b"_NET_ACTIVE_WINDOW")?;
+            conn.flush().ok()?;
             Some(Self {
                 conn,
                 root,
                 atom_pid,
                 atom_name,
                 atom_utf8,
-                atom_active,
-                main_window: NONE,
+                main_window: MAIN_WINDOW.with(Cell::get),
                 popup: NONE,
                 keyboard_grabbed: false,
-                virt_rect: None,
+                layout: None,
+                layout_at: None,
+                raise_needed: false,
+                watching_root: false,
+                reported: false,
+                cursor_confined: false,
+                confine_cursor: false,
                 resync_pointer: false,
                 closed_popup: NONE,
                 broken: false,
@@ -316,71 +421,67 @@ mod overlay {
             })
         }
 
-        /// Bounding box of every active output in root coordinates.
-        fn virtual_rect(&mut self) -> Option<(i32, i32, u32, u32)> {
-            let mut bounds: Option<(i32, i32, i32, i32)> = None;
-            if let Ok(reply) = get_screen_resources_current(&self.conn, self.root) {
-                if let Ok(resources) = reply.reply() {
-                    for crtc in resources.crtcs {
-                        let Ok(info) = get_crtc_info(&self.conn, crtc, resources.config_timestamp) else {
-                            continue;
-                        };
-                        let Ok(info) = info.reply() else { continue };
-                        // An inactive CRTC has no mode and zero size.
-                        if info.width == 0 || info.height == 0 {
-                            continue;
-                        }
-                        let (x, y) = (i32::from(info.x), i32::from(info.y));
-                        let (w, h) = (i32::from(info.width), i32::from(info.height));
-                        bounds = Some(match bounds {
-                            None => (x, y, x + w, y + h),
-                            Some((min_x, min_y, max_x, max_y)) => {
-                                (min_x.min(x), min_y.min(y), max_x.max(x + w), max_y.max(y + h))
-                            }
-                        });
-                    }
-                }
-            }
-            match bounds {
-                Some((min_x, min_y, max_x, max_y)) if max_x > min_x && max_y > min_y => {
-                    Some((min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32))
-                }
-                // No RandR or no active CRTC: fall back to the whole screen.
-                _ => {
-                    let screen = self.conn.setup().roots.iter().find(|s| s.root == self.root)?;
-                    Some((0, 0, u32::from(screen.width_in_pixels), u32::from(screen.height_in_pixels)))
-                }
-            }
+        fn screen_size(&self) -> Option<(u32, u32)> {
+            self.conn
+                .setup()
+                .roots
+                .iter()
+                .find(|s| s.root == self.root)
+                .map(|s| (u32::from(s.width_in_pixels), u32::from(s.height_in_pixels)))
         }
 
-        /// Center of the primary output (the one RandR reports as primary,
-        /// otherwise the first active one) in root coordinates.
-        fn primary_center(&mut self) -> Option<(i32, i32)> {
-            let reply = get_screen_resources_current(&self.conn, self.root).ok()?;
-            let resources = reply.reply().ok()?;
+        /// Active outputs as rectangles in root coordinates, and which one
+        /// RandR reports as primary.
+        fn query_outputs(&mut self) -> Option<(Vec<(i32, i32, u32, u32)>, Option<usize>)> {
+            let resources = get_screen_resources_current(&self.conn, self.root).ok()?.reply().ok()?;
             let primary = get_output_primary(&self.conn, self.root)
                 .ok()
                 .and_then(|c| c.reply().ok())
                 .map(|r| r.output)
                 .unwrap_or(NONE);
-            let mut first: Option<(i32, i32, u32, u32)> = None;
+            let mut outputs = Vec::new();
+            let mut primary_index = None;
             for crtc in resources.crtcs {
-                let Ok(info) = get_crtc_info(&self.conn, crtc, resources.config_timestamp) else {
-                    continue;
-                };
-                let Ok(info) = info.reply() else { continue };
+                let info = get_crtc_info(&self.conn, crtc, resources.config_timestamp).ok()?.reply().ok()?;
+                // An inactive CRTC has no mode and zero size.
                 if info.width == 0 || info.height == 0 {
                     continue;
                 }
-                let rect = (i32::from(info.x), i32::from(info.y), u32::from(info.width), u32::from(info.height));
-                if first.is_none() {
-                    first = Some(rect);
-                }
                 if primary != NONE && info.outputs.contains(&primary) {
-                    return Some((rect.0 + rect.2 as i32 / 2, rect.1 + rect.3 as i32 / 2));
+                    primary_index = Some(outputs.len());
                 }
+                outputs.push((i32::from(info.x), i32::from(info.y), u32::from(info.width), u32::from(info.height)));
             }
-            first.map(|(x, y, w, h)| (x + w as i32 / 2, y + h as i32 / 2))
+            Some((outputs, primary_index))
+        }
+
+        /// Monitor layout, from the cache while it is fresh.
+        fn layout(&mut self) -> Option<Layout> {
+            if self.layout.is_some() && self.layout_at.is_some_and(|t| t.elapsed() < LAYOUT_INTERVAL) {
+                return self.layout;
+            }
+            let screen = self.screen_size();
+            let found = match self.query_outputs() {
+                Some((outputs, primary_index)) => Layout::from_outputs(&outputs, primary_index, screen),
+                // No RandR: the whole screen.
+                None => screen.map(|(w, h)| Layout { virt: (0, 0, w, h), primary: center_of((0, 0, w, h)) }),
+            };
+            if found.is_some() {
+                self.layout_at = Some(Instant::now());
+            }
+            self.layout = found.or(self.layout);
+            self.layout
+        }
+
+        /// Bounding box of every active output in root coordinates.
+        fn virtual_rect(&mut self) -> Option<(i32, i32, u32, u32)> {
+            self.layout().map(|l| l.virt)
+        }
+
+        /// Center of the primary output (the one RandR reports as primary,
+        /// otherwise the first active one) relative to the virtual screen.
+        fn primary_relative(&mut self) -> Option<(f32, f32)> {
+            self.layout().map(|l| l.relative(l.primary))
         }
 
         fn pid_of(&mut self, window: Window) -> Option<u32> {
@@ -475,21 +576,31 @@ mod overlay {
         fn try_grab(&mut self, window: Window) {
             let now = Instant::now();
             if !self.keyboard_grabbed {
-                let status = self
+                let reply = self
                     .conn
                     .grab_keyboard(true, window, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
                     .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|r| r.status);
-                match status {
-                    Some(GrabStatus::SUCCESS) => self.keyboard_grabbed = true,
-                    Some(_) => {}
-                    None => self.broken = true,
+                    .map(|c| c.reply());
+                match reply {
+                    None | Some(Err(ReplyError::ConnectionError(_))) => self.broken = true,
+                    // Refused by the server (the popup is not viewable, for
+                    // example): tried again later.
+                    Some(Err(ReplyError::X11Error(_))) => {}
+                    Some(Ok(reply)) => self.keyboard_grabbed = reply.status == GrabStatus::SUCCESS,
                 }
             }
             if !self.keyboard_grabbed {
                 // Another client (a menu, the WM) holds a grab right now.
                 self.next_grab_try = Some(now + GRAB_RETRY);
+            }
+        }
+
+        /// Note a structure event reported on the root (see `connect`): a
+        /// top-level window other than the popup was mapped or restacked, so
+        /// it may now be above the popup.
+        fn note_structure(&mut self, event: Window, window: Window) {
+            if event == self.root && window != self.popup && window != NONE {
+                self.raise_needed = true;
             }
         }
 
@@ -518,6 +629,9 @@ mod overlay {
                             self.broken = true;
                         }
                     }
+                    Ok(Some(Event::MapNotify(e))) => self.note_structure(e.event, e.window),
+                    Ok(Some(Event::ConfigureNotify(e))) => self.note_structure(e.event, e.window),
+                    Ok(Some(Event::CirculateNotify(e))) => self.note_structure(e.event, e.window),
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(_) => {
@@ -528,44 +642,119 @@ mod overlay {
             }
         }
 
-        /// Raise the popup above every other window, make sure it still
-        /// covers the whole virtual screen, owns the keyboard grab and has
-        /// the focus. Called on every frame while shown.
-        fn enforce(&mut self) {
-            let now = Instant::now();
-            let due = self.last_assert.is_none_or(|t| now.duration_since(t) >= ASSERT_INTERVAL);
-            if due {
-                // Periodically make sure the cached XID is still ours (XIDs
-                // can be recycled), refresh the monitor layout and re-assert
-                // the keyboard grab: the server releases it silently when the
-                // popup becomes unviewable and it cannot be queried.
-                let cached = self.popup;
-                if cached != NONE && !self.is_popup(cached) {
-                    self.popup = NONE;
-                }
-                self.keyboard_grabbed = false;
-                self.virt_rect = self.virtual_rect();
-            }
-            let Some(window) = self.locate_popup() else { return };
-            let Some((vx, vy, vw, vh)) = self.virt_rect else { return };
+        /// Discard the events queued on this connection (no popup to relay
+        /// key events to).
+        fn drain_events(&mut self) {
+            while let Ok(Some(_)) = self.conn.poll_for_event() {}
+        }
 
-            let bounds_ok = self
+        /// Keep the popup above every other window, covering the whole
+        /// virtual screen, owning the keyboard grab and the focus. Called on
+        /// every frame of the popup. Returns true while the popup still has
+        /// to be shown: it is created unmapped and mapped once its first
+        /// frame is on screen (see `popup::render_popup`), and it can get no
+        /// focus or grab before it is viewable.
+        ///
+        /// The popup is an override-redirect window: no window manager
+        /// moves, resizes, restacks or decorates it, so its geometry is only
+        /// corrected when it is actually wrong and it is raised only after
+        /// another top-level window landed above it. Reconfiguring a window
+        /// on a timer makes a compositor rebuild it, which shows as a
+        /// flicker.
+        fn enforce(&mut self) -> bool {
+            let now = Instant::now();
+            if !self.watching_root {
+                // (see `connect`)
+                let mask = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+                if self.conn.change_window_attributes(self.root, &mask).is_err()
+                    || self.conn.flush().is_err()
+                {
+                    self.broken = true;
+                }
+                self.watching_root = true;
+            }
+            let Some(window) = self.locate_popup() else {
+                // Not on the server yet: shown by the first frame anyway.
+                return true;
+            };
+            // `map_state` tells whether the popup is shown; its size comes
+            // from its geometry and its place on the virtual screen from its
+            // translation to the root window (an override-redirect window is
+            // a direct child of the root).
+            let attrs = self
+                .conn
+                .get_window_attributes(window)
+                .ok()
+                .and_then(|c| c.reply().ok());
+            let Some(attrs) = attrs else {
+                // Gone (or unreadable): look for it again next frame.
+                self.popup = NONE;
+                return false;
+            };
+            if attrs.map_state != MapState::VIEWABLE {
+                return true;
+            }
+            if !self.cursor_confined {
+                // winit's confined grab needs a viewable window.
+                self.cursor_confined = true;
+                self.confine_cursor = true;
+            }
+            let geometry = self
                 .conn
                 .get_geometry(window)
                 .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|g| u32::from(g.width) == vw && u32::from(g.height) == vh)
-                .unwrap_or(true)
-                && self
-                    .conn
-                    .translate_coordinates(window, self.root, 0, 0)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|t| i32::from(t.dst_x) == vx && i32::from(t.dst_y) == vy)
-                    .unwrap_or(true);
-            let focused = self.has_focus(window);
+                .and_then(|c| c.reply().ok());
+            let origin = self
+                .conn
+                .translate_coordinates(window, self.root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok());
+            let (Some(geometry), Some(origin)) = (geometry, origin) else {
+                self.popup = NONE;
+                return false;
+            };
+            let Some((vx, vy, vw, vh)) = self.virtual_rect() else { return false };
+            if !self.reported {
+                self.reported = true;
+                let layout = self.layout().map(|l| {
+                    format!(
+                        "virtual screen {},{} {}x{}; primary monitor center {},{}",
+                        l.virt.0, l.virt.1, l.virt.2, l.virt.3, l.primary.0, l.primary.1
+                    )
+                });
+                eprintln!(
+                    "Reminder: X11 popup window {window:#x} at {},{} {}x{}; {}",
+                    origin.dst_x,
+                    origin.dst_y,
+                    geometry.width,
+                    geometry.height,
+                    layout.unwrap_or_else(|| "monitor layout unknown".to_string())
+                );
+            }
 
-            if due || !bounds_ok || !focused {
+            let due = self.last_assert.is_none_or(|t| now.duration_since(t) >= ASSERT_INTERVAL);
+            if due {
+                // Periodically make sure the cached XID is still ours (XIDs
+                // can be recycled) and re-assert the keyboard grab: the server
+                // releases it silently when the popup becomes unviewable and
+                // it cannot be queried.
+                let cached = self.popup;
+                if cached != NONE && !self.is_popup(cached) {
+                    // The XID was recycled: forget it, look again next frame.
+                    self.popup = NONE;
+                    self.keyboard_grabbed = false;
+                    return true;
+                }
+                self.keyboard_grabbed = false;
+                self.last_assert = Some(now);
+            }
+
+            let bounds_ok = u32::from(geometry.width) == vw
+                && u32::from(geometry.height) == vh
+                && i32::from(origin.dst_x) == vx
+                && i32::from(origin.dst_y) == vy;
+            let raise = std::mem::take(&mut self.raise_needed);
+            if !bounds_ok {
                 let _ = self.conn.configure_window(
                     window,
                     &ConfigureWindowAux::new()
@@ -575,41 +764,27 @@ mod overlay {
                         .height(vh)
                         .stack_mode(StackMode::ABOVE),
                 );
-                if let Some(top) = self.top_level(window) {
-                    let _ = self
-                        .conn
-                        .configure_window(top, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
-                }
-                if !focused {
-                    let _ = self.conn.set_input_focus(InputFocus::POINTER_ROOT, window, CURRENT_TIME);
-                    // Also let the WM know, so its own focus/stacking state agrees.
-                    let event = ClientMessageEvent::new(
-                        CLIENT_MESSAGE_EVENT,
-                        self.root,
-                        self.atom_active,
-                        ClientMessageData::from([1u32, CURRENT_TIME, 0, 0, 0]),
-                    );
-                    let _ = self.conn.send_event(
-                        false,
-                        self.root,
-                        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                        event,
-                    );
-                }
-                self.last_assert = Some(now);
+            } else if raise {
+                let _ = self
+                    .conn
+                    .configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
             }
 
+            if !self.has_focus(window) {
+                let _ = self.conn.set_input_focus(InputFocus::POINTER_ROOT, window, CURRENT_TIME);
+            }
             if !self.keyboard_grabbed && self.next_grab_try.is_none_or(|t| now >= t) {
                 self.try_grab(window);
             }
             if self.conn.flush().is_err() {
                 self.broken = true;
-                return;
+                return false;
             }
             self.forward_keys();
             if self.conn.flush().is_err() {
                 self.broken = true;
             }
+            false
         }
 
         fn release(&mut self) {
@@ -624,8 +799,22 @@ mod overlay {
                 self.resync_pointer = true;
             }
             self.popup = NONE;
-            self.virt_rect = None;
+            self.layout = None;
+            self.layout_at = None;
+            self.raise_needed = false;
+            self.reported = false;
+            self.cursor_confined = false;
+            self.confine_cursor = false;
             self.next_grab_try = None;
+            self.last_assert = None;
+            if self.watching_root {
+                // Stop watching the root while no popup is up: nothing would
+                // read the events and they would pile up.
+                let mask = ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT);
+                let _ = self.conn.change_window_attributes(self.root, &mask);
+                self.watching_root = false;
+                self.drain_events();
+            }
             if self.conn.flush().is_err() {
                 self.broken = true;
             }
@@ -713,8 +902,8 @@ mod overlay {
 
     /// Mirrors winit's backend choice: Wayland when `WAYLAND_DISPLAY` or
     /// `WAYLAND_SOCKET` is set, otherwise X11 when `DISPLAY` is set. The X11
-    /// overlay only applies to the X11 backend; on Wayland the popup is a
-    /// plain fullscreen window.
+    /// overlay only applies to the X11 backend; on Wayland the popup is
+    /// shown on the primary monitor by a helper process (`popup_host`).
     fn x11_session() -> bool {
         fn set(key: &str) -> bool {
             std::env::var_os(key).map(|v| !v.is_empty()).unwrap_or(false)
@@ -742,6 +931,7 @@ mod overlay {
 
     /// Remembers the main window's XID so the popup search can skip it.
     pub fn set_main_window(window: u32) {
+        MAIN_WINDOW.with(|slot| slot.set(window));
         let _ = with_session(|s| s.main_window = window);
     }
 
@@ -766,27 +956,48 @@ mod overlay {
     /// Center of the primary monitor expressed in the popup viewport's
     /// coordinate space.
     pub fn primary_center(screen: Rect) -> Pos2 {
-        let located = with_session(|s| Some((s.virtual_rect()?, s.primary_center()?)));
-        let Some(Some(((vx, vy, vw, vh), (cx, cy)))) = located else {
-            return screen.center();
-        };
-        let rel_x = ((cx - vx) as f32) / vw as f32;
-        let rel_y = ((cy - vy) as f32) / vh as f32;
-        Pos2::new(
-            screen.left() + screen.width() * rel_x,
-            screen.top() + screen.height() * rel_y,
-        )
+        // The viewport spans the virtual screen exactly, so the center is the
+        // same share of the way across both.
+        match with_session(|s| s.primary_relative()) {
+            Some(Some((rel_x, rel_y))) => Pos2::new(
+                screen.left() + screen.width() * rel_x,
+                screen.top() + screen.height() * rel_y,
+            ),
+            _ => screen.center(),
+        }
     }
 
     /// Keep the popup above every other window, sized to the entire virtual
-    /// desktop (all monitors), holding the keyboard and pointer, and with the
-    /// focus (so Alt+Tab or clicking another app cannot take over).
-    pub fn enforce_popup() {
-        let _ = with_session(|s| s.enforce());
+    /// desktop (all monitors), holding the keyboard, and with the focus (so
+    /// Alt+Tab or clicking another app cannot take over). Returns true while
+    /// the popup still has to be shown (its first frame is not on screen yet).
+    ///
+    /// Without an X11 session (Wayland, or a failed X connection) there is
+    /// nothing to enforce: the window is shown by its first frame, which is
+    /// asked for once per popup session (`show_pending`) so that it is never
+    /// left unmapped.
+    pub fn enforce_popup() -> bool {
+        with_session(|s| s.enforce()).unwrap_or_else(show_pending)
+    }
+
+    /// Without an X connection nothing can tell when the popup window is
+    /// mapped, so the first frame of a popup session asks to show it. Asked
+    /// for on every frame it would keep the window repainting at full rate
+    /// (a viewport command requests an immediate repaint), so this is true
+    /// once per popup session and set again by `release`.
+    fn show_pending() -> bool {
+        SHOW_PENDING.with(|pending| pending.replace(false))
+    }
+
+    /// Whether the pointer has to be confined to the popup in this frame:
+    /// true once per popup session, after its window first became viewable.
+    pub fn take_confine_cursor() -> bool {
+        with_session(|s| std::mem::take(&mut s.confine_cursor)).unwrap_or(false)
     }
 
     /// Drop the grabs when the last popup closes.
     pub fn release() {
+        SHOW_PENDING.with(|pending| pending.set(true));
         let _ = with_session(|s| s.release());
     }
 
@@ -795,6 +1006,50 @@ mod overlay {
     /// Returns true while that is still pending.
     pub fn after_popup() -> bool {
         with_session(|s| s.resync_pointer()).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{bounds_of, center_of, Layout};
+
+        #[test]
+        fn the_virtual_screen_bounding_box_ignores_outputs_that_are_off() {
+            let outputs = [(0, 0, 1920, 1080), (1920, -200, 2560, 1440), (5000, 0, 0, 0)];
+            // y spans -200..1240 on the second output and 0..1080 on the first.
+            assert_eq!(bounds_of(&outputs), Some((0, -200, 4480, 1440)));
+            assert_eq!(bounds_of(&[(0, 0, 0, 0)]), None);
+            assert_eq!(bounds_of(&[]), None);
+        }
+
+        #[test]
+        fn the_layout_spans_every_output_and_centers_on_the_primary_one() {
+            // Primary on the right of and above the first output.
+            let outputs = [(0, 200, 1920, 1080), (-1280, 0, 1280, 1024), (1920, 200, 1920, 1080)];
+            let layout = Layout::from_outputs(&outputs, Some(2), Some((800, 600))).expect("layout");
+            assert_eq!(layout.virt, (-1280, 0, 5120, 1280));
+            // The output RandR calls primary, not the first or the middle one.
+            assert_eq!(layout.primary, (2880, 740));
+            assert_eq!(layout.relative(layout.primary), (0.8125, 0.578125));
+            // Top-left corner of the virtual screen, its center and its far corner.
+            assert_eq!(layout.relative((-1280, 0)), (0.0, 0.0));
+            assert_eq!(layout.relative((1280, 640)), (0.5, 0.5));
+            assert_eq!(layout.relative((3840, 1280)), (1.0, 1.0));
+            // A point outside stays at the edge.
+            assert_eq!(layout.relative((9999, -9999)), (1.0, 0.0));
+
+            // Without a primary output the first active one is used.
+            let layout = Layout::from_outputs(&outputs, None, Some((800, 600))).expect("layout");
+            assert_eq!(layout.primary, center_of(outputs[0]));
+        }
+
+        #[test]
+        fn without_an_active_output_the_whole_screen_is_the_layout() {
+            let layout = Layout::from_outputs(&[(0, 0, 0, 0)], None, Some((1920, 1200))).expect("layout");
+            assert_eq!(layout.virt, (0, 0, 1920, 1200));
+            assert_eq!(layout.primary, (960, 600));
+            assert_eq!(layout.relative(layout.primary), (0.5, 0.5));
+            assert!(Layout::from_outputs(&[], None, None).is_none());
+        }
     }
 }
 
@@ -808,7 +1063,9 @@ mod overlay {
     pub fn primary_center(screen: Rect) -> Pos2 {
         screen.center()
     }
-    pub fn enforce_popup() {}
+    pub fn enforce_popup() -> bool {
+        false
+    }
 }
 
 /// Finishes the popup session on the main window (X11 only). Returns true
@@ -821,6 +1078,13 @@ pub fn after_popup() -> bool {
 #[cfg(not(target_os = "linux"))]
 pub fn after_popup() -> bool {
     false
+}
+
+/// Whether the pointer has to be confined to the popup now (X11 only: once
+/// per popup session, after its window first became viewable).
+#[cfg(target_os = "linux")]
+pub fn confine_cursor() -> bool {
+    overlay::is_x11() && overlay::take_confine_cursor()
 }
 
 /// Remembers the native handle of the main window so the X11 overlay can
@@ -1010,6 +1274,10 @@ pub type SharedPopup = Arc<Mutex<PopupState>>;
 
 /// The popup's window: borderless, transparent, always on top, covering the
 /// whole virtual screen (or fullscreen where the screen cannot be measured).
+///
+/// The builder must be the same on every frame of a popup: egui only turns
+/// the fields that changed into viewport commands, and a differing field
+/// (such as `visible`) would be applied again and again.
 pub fn popup_viewport_builder(
     pixels_per_point: f32,
     icon: Option<std::sync::Arc<egui::IconData>>,
@@ -1033,6 +1301,14 @@ pub fn popup_viewport_builder(
                 .with_clamp_size_to_monitor_size(false)
                 .with_position(pos)
                 .with_inner_size(size);
+            #[cfg(target_os = "linux")]
+            {
+                // X11: the window is created unmapped, so that its first
+                // frame (painted at the right size and place already) is on
+                // screen when it appears (`render_popup` shows it), and no
+                // window manager manages it (see `overlay`).
+                builder = builder.with_override_redirect(true).with_visible(false);
+            }
         }
         None => {
             builder = builder.with_fullscreen(true);
@@ -1044,22 +1320,52 @@ pub fn popup_viewport_builder(
     builder
 }
 
-/// Setup run before every popup frame.
-pub(crate) fn popup_frame_setup(cctx: &Context) {
+/// How the popup window asks to be painted: at full rate while the intro
+/// animation plays, then only as often as the countdown, the clock, the
+/// blinking of the last seconds and the progress bar need a new frame. A
+/// continuous repaint of a window covering every monitor kept the CPU (or
+/// a software renderer) busy for the whole display time.
+pub(crate) fn repaint_delay(elapsed_ms: i64, remain_ms: i64) -> Option<Duration> {
+    const INTRO_MS: i64 = 450;
+    if elapsed_ms < INTRO_MS {
+        None
+    } else if remain_ms <= 10_000 {
+        Some(Duration::from_millis(100))
+    } else {
+        Some(Duration::from_millis(250))
+    }
+}
+
+/// Setup run before every popup frame. Returns true while the popup window
+/// still has to be shown (X11: it is created unmapped and mapped once its
+/// first frame is on screen, see `render_popup`).
+pub(crate) fn popup_frame_setup(cctx: &Context) -> bool {
     // Alt+F4 must not tear down the overlay; only ✕/Esc/timeout dismiss it.
     if cctx.input(|i| i.viewport().close_requested()) {
         cctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
     }
-    overlay::enforce_popup();
+    let unshown = overlay::enforce_popup();
     // Pointer: winit's own confined grab, so winit keeps receiving the
     // events. The popup covers the whole virtual screen, so confining the
     // cursor to it leaves the mouse free to move on every monitor while
-    // clicks cannot reach other windows.
+    // clicks cannot reach other windows. Asked for once per popup session,
+    // once the window is viewable (winit's grab needs that): a viewport
+    // command asks for an immediate repaint, so one on every frame would
+    // keep the window repainting at full rate.
     #[cfg(target_os = "linux")]
-    if overlay::is_x11() {
+    if confine_cursor() {
         cctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
             egui::viewport::CursorGrab::Confined,
         ));
+    }
+    unshown
+}
+
+/// Asks for the next popup frame (see `repaint_delay`).
+pub(crate) fn request_popup_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: i64) {
+    match repaint_delay(elapsed_ms, remain_ms) {
+        Some(delay) => cctx.request_repaint_after(delay),
+        None => cctx.request_repaint(),
     }
 }
 
@@ -1081,14 +1387,23 @@ pub fn render_popup(
         unlock_cursor();
         return false;
     }
+    let now = now_ms();
 
     let builder = popup_viewport_builder(ctx.pixels_per_point(), icon);
     let dismissed = ctx.show_viewport_immediate(popup_viewport_id(), builder, |ui, _class| {
         let cctx = ui.ctx().clone();
-        popup_frame_setup(&cctx);
+        let unshown = popup_frame_setup(&cctx);
         let close = draw_popup(&cctx, ui, &mut popup, icons);
-        // Keep the countdown/clock/animations updating.
-        cctx.request_repaint();
+        if unshown {
+            // Viewport commands run after this frame has been swapped, so
+            // the window appears with its first frame on screen.
+            cctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        if let Some(active) = popup.active.as_ref() {
+            let elapsed = (now - active.start_at_ms).max(0);
+            let remain = (active.display_ms - elapsed).max(0);
+            request_popup_repaint(&cctx, elapsed, remain);
+        }
         close
     });
 
@@ -1108,21 +1423,25 @@ pub fn render_popup(
 /// reminder, reduced to what the popup paints. The helper starts its own
 /// timer when its window appears, shortened by the time already spent, so
 /// its fade-in plays and it ends on the same instant as the main window's
-/// timer.
+/// timer. `monitor` is the primary monitor's index among the compositor's
+/// outputs, where the helper shows its window.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PopupJob {
     pub config: ReminderConfig,
     pub display_ms: i64,
+    #[serde(default)]
+    pub monitor: usize,
 }
 
 #[cfg(target_os = "linux")]
 impl PopupJob {
-    pub fn new(active: &ActivePopup, now: i64) -> Self {
+    pub fn new(active: &ActivePopup, now: i64, monitor: usize) -> Self {
         let elapsed = (now - active.start_at_ms).clamp(0, active.display_ms);
         Self {
             config: active.reminder.config.clone(),
             display_ms: active.display_ms - elapsed,
+            monitor,
         }
     }
 
@@ -1552,6 +1871,17 @@ mod tests {
 
         popup.dismiss(6_000);
         assert!(!popup.is_active());
+    }
+
+    #[test]
+    fn the_popup_is_painted_at_full_rate_only_during_its_intro() {
+        use std::time::Duration;
+        assert_eq!(repaint_delay(0, 60_000), None);
+        assert_eq!(repaint_delay(449, 60_000), None);
+        assert_eq!(repaint_delay(450, 60_000), Some(Duration::from_millis(250)));
+        // The blinking of the last seconds needs finer steps.
+        assert_eq!(repaint_delay(50_000, 10_000), Some(Duration::from_millis(100)));
+        assert_eq!(repaint_delay(60_000, 0), Some(Duration::from_millis(100)));
     }
 
     #[test]

@@ -37,6 +37,9 @@ tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 x11rb = { version = "0.13", features = ["randr"] }
 # Already in the tree through ksni; used directly to probe for a tray host.
 zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+# Already in the tree through winit; used directly to tell the outputs of a
+# Wayland compositor apart (which one is the primary monitor).
+wayland-client = "0.31"
 
 [profile.release]
 lto = "thin"

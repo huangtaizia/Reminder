@@ -145,6 +145,11 @@ impl ReminderApp {
         theme::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let wayland = popup::is_wayland();
+        #[cfg(target_os = "linux")]
+        {
+            let session = if wayland { "Wayland" } else { "X11" };
+            eprintln!("Reminder: {session} session, pid {}", std::process::id());
+        }
         if start_hidden && !wayland {
             // eframe force-shows the root window after the first painted frame, so
             // explicitly hide it once more for --minimized / minimized autostart.
@@ -656,10 +661,17 @@ impl eframe::App for ReminderApp {
             ctx.request_repaint();
         }
 
-        // Popup lifecycle: keep a full pass running while the popup (or its cleanup pass) is active.
-        if self.popup_lock().is_active() || self.popup_viewport_alive {
+        // A popup that has no window yet needs the main window's ui pass
+        // (which creates it) also when the main window is minimized. The
+        // command asks for one such pass. It is not sent on every pass: a
+        // viewport command requests an immediate repaint, so one per pass
+        // kept the window repainting at full rate for the whole display
+        // time, which kept a CPU core (or a software renderer) busy. The
+        // popup viewport asks for the frames it needs itself (see
+        // `popup::render_popup`), and the timer below wakes the window for
+        // its deadlines.
+        if self.popup_lock().is_active() && !self.popup_viewport_alive {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-            ctx.request_repaint();
         }
 
         // Wake up for the next scheduler deadline even while hidden.
@@ -689,10 +701,6 @@ impl eframe::App for ReminderApp {
             } else if self.close_dialog {
                 self.close_dialog = false;
             }
-        }
-
-        if self.popup_lock().is_active() || self.popup_viewport_alive {
-            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
 
         let rendered_popup = self.popup_lock().is_active();
@@ -733,10 +741,6 @@ impl eframe::App for ReminderApp {
             }
 
             self.apply_actions(&ctx, actions);
-
-            if self.popup_lock().is_active() {
-                ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
-            }
 
             if self.close_dialog {
                 let mut modal_actions = Vec::new();

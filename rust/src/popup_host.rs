@@ -21,9 +21,12 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui;
+use zbus::zvariant::{Array, OwnedStructure, Structure};
 
 use crate::icons::IconSet;
 use crate::popup::{self, ActivePopup, PopupJob, PopupState, SharedPopup};
@@ -31,6 +34,9 @@ use crate::scheduler::now_ms;
 
 /// Command-line flag that starts this executable as the popup helper.
 const WORKER_FLAG: &str = "--popup";
+/// How long the probe for the primary monitor may take (a wedged session bus
+/// must not delay popups).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The path of the popup job, when this process was started as the helper.
 pub fn worker_job_path() -> Option<PathBuf> {
@@ -57,7 +63,16 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
     // The job file is only needed until here.
     let _ = std::fs::remove_file(job_path);
 
-    let viewport = popup::popup_viewport_builder(1.0, Some(crate::app::load_window_icon()));
+    eprintln!(
+        "Reminder: popup helper started on monitor index {} (pid {})",
+        job.monitor,
+        std::process::id()
+    );
+    // The compositor chooses the output of a plain fullscreen window by
+    // itself (where the pointer or the focused window is), so the window is
+    // shown on the monitor the main process picked instead.
+    let viewport = popup::popup_viewport_builder(1.0, Some(crate::app::load_window_icon()))
+        .with_monitor(job.monitor);
     let options = crate::native_options(viewport);
     eframe::run_native(
         "Reminder",
@@ -98,16 +113,22 @@ impl eframe::App for PopupWorker {
             return;
         }
 
-        popup::popup_frame_setup(&ctx);
+        // (The popup window of the helper is shown by eframe itself: nothing
+        // is pending here, see `popup::popup_frame_setup`.)
+        let _ = popup::popup_frame_setup(&ctx);
         let close = popup::draw_popup(&ctx, ui, &mut popup, &self.icons);
         if close {
             popup.dismiss(now_ms());
         }
         // Fallback: if the popup expired while it was painted, advance as well.
         popup.tick(now_ms());
-        if popup.is_active() {
-            // Keep the countdown/clock/animations updating.
-            ctx.request_repaint();
+        if let Some(active) = popup.active.as_ref() {
+            // Keep the countdown/clock/animations updating, at the rate they
+            // need (a repaint on every frame kept a CPU core busy).
+            let now = now_ms();
+            let elapsed = (now - active.start_at_ms).max(0);
+            let remain = (active.display_ms - elapsed).max(0);
+            popup::request_popup_repaint(&ctx, elapsed, remain);
         } else {
             close_window(&ctx);
         }
@@ -131,15 +152,52 @@ struct Worker {
     job_path: PathBuf,
 }
 
-type SpawnWorker = Box<dyn FnMut(&ActivePopup, i64) -> io::Result<Worker>>;
+type SpawnWorker = Box<dyn FnMut(&ActivePopup, i64, usize) -> io::Result<Worker>>;
+
+/// The monitor the helper shows the popup on: known only once the probe
+/// for it (see `primary_monitor_index`) has answered, and probed again
+/// meanwhile.
+#[derive(Default)]
+struct PrimaryMonitor {
+    index: Arc<Mutex<Option<usize>>>,
+    probing: Arc<AtomicBool>,
+}
+
+impl PrimaryMonitor {
+    /// The index to show a popup on: the primary monitor's when known, the
+    /// first output otherwise. Starts a probe in the background when none
+    /// is running, so that a changed monitor layout is picked up.
+    fn index(&self) -> usize {
+        if !self.probing.swap(true, Ordering::AcqRel) {
+            let spawned = std::thread::Builder::new()
+                .name("display-probe".to_string())
+                .spawn({
+                    let index = Arc::clone(&self.index);
+                    let probing = Arc::clone(&self.probing);
+                    move || {
+                        let found = primary_monitor_index();
+                        if let Ok(mut index) = index.lock() {
+                            *index = Some(found);
+                        }
+                        probing.store(false, Ordering::Release);
+                    }
+                });
+            if spawned.is_err() {
+                self.probing.store(false, Ordering::Release);
+            }
+        }
+        self.index.lock().ok().and_then(|index| *index).unwrap_or(0)
+    }
+}
 
 /// Keeps a helper running for the active popup.
 pub struct PopupHost {
     worker: Option<Worker>,
     /// Reminders for which starting the helper failed; they are not retried
-    /// on every tick.
+    /// on every tick (only the active one is remembered).
     failed: Vec<String>,
     spawn: SpawnWorker,
+    monitor: PrimaryMonitor,
 }
 
 impl Default for PopupHost {
@@ -154,11 +212,15 @@ impl PopupHost {
     }
 
     fn with_spawner(spawn: SpawnWorker) -> Self {
-        Self {
+        let host = Self {
             worker: None,
             failed: Vec::new(),
             spawn,
-        }
+            monitor: PrimaryMonitor::default(),
+        };
+        // The first popup should not have to wait for the probe.
+        host.monitor.index();
+        host
     }
 
     /// Call on every logic tick. Starts a helper for the active popup, stops
@@ -190,6 +252,7 @@ impl PopupHost {
         }
 
         let Some(active) = popup.active.as_ref() else {
+            self.failed.clear();
             self.stop_worker();
             return;
         };
@@ -201,11 +264,16 @@ impl PopupHost {
             // it): this helper shows a popup that is gone.
             self.stop_worker();
         }
+        // A popup that is gone is never retried, so its failure is forgotten.
+        self.failed.retain(|id| id == &active.reminder.id);
         if self.failed.contains(&active.reminder.id) {
             return;
         }
         let now = now_ms();
-        if let Err(err) = (self.spawn)(active, now).map(|worker| self.worker = Some(worker)) {
+        let monitor = self.monitor.index();
+        if let Err(err) =
+            (self.spawn)(active, now, monitor).map(|worker| self.worker = Some(worker))
+        {
             self.failed.push(active.reminder.id.clone());
             eprintln!("Reminder: cannot show the popup: {err}");
         }
@@ -236,10 +304,10 @@ fn shown_id(popup: &PopupState) -> Option<&str> {
 }
 
 /// Starts the helper for the active popup.
-fn spawn_worker(active: &ActivePopup, now: i64) -> io::Result<Worker> {
+fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize) -> io::Result<Worker> {
     let exe = std::env::current_exe()?;
     let job_path = job_file_path();
-    let job = PopupJob::new(active, now);
+    let job = PopupJob::new(active, now, monitor);
     let encoded = serde_json::to_vec(&job).map_err(io::Error::other)?;
     std::fs::write(&job_path, encoded)?;
     let child = match Command::new(exe)
@@ -256,11 +324,179 @@ fn spawn_worker(active: &ActivePopup, now: i64) -> io::Result<Worker> {
             return Err(err);
         }
     };
+    eprintln!(
+        "Reminder: popup helper {} started for {:?}",
+        child.id(),
+        active.reminder.id
+    );
     Ok(Worker {
         child,
         reminder_id: active.reminder.id.clone(),
         job_path,
     })
+}
+
+/// Index of the primary monitor among the compositor's outputs, which is
+/// the order the compositor announces them in and winit lists the monitors
+/// in (`ViewportBuilder::with_monitor`). The Wayland protocol has no primary
+/// output; GNOME reports it on D-Bus (Mutter's DisplayConfig) as the
+/// connector of the logical monitor flagged primary, which is also the
+/// `wl_output` name of that monitor. Without that (another desktop, no
+/// session bus, no match) this is the first output.
+fn primary_monitor_index() -> usize {
+    let Some(connector) = primary_connector() else {
+        return 0;
+    };
+    let Some(names) = output_names() else {
+        return 0;
+    };
+    let index = names
+        .iter()
+        .position(|name| name == &connector)
+        .unwrap_or(0);
+    eprintln!(
+        "Reminder: primary monitor connector {connector:?}, outputs {names:?} -> index {index}"
+    );
+    index
+}
+
+/// Connector of the monitor Mutter's DisplayConfig reports as primary
+/// (see `primary_monitor_index`), probed off the main thread and within
+/// `PROBE_TIMEOUT`.
+fn primary_connector() -> Option<String> {
+    use std::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("display-config-probe".to_string())
+        .spawn(move || {
+            let _ = tx.send(primary_connector_dbus());
+        })
+        .ok()?;
+    rx.recv_timeout(PROBE_TIMEOUT).ok().flatten()
+}
+
+fn primary_connector_dbus() -> Option<String> {
+    use zbus::blocking::Connection;
+
+    let conn = Connection::session().ok()?;
+    let reply = conn
+        .call_method(
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "/org/gnome/Mutter/DisplayConfig",
+            Some("org.gnome.Mutter.DisplayConfig"),
+            "GetCurrentState",
+            &(),
+        )
+        .ok()?;
+    let state = reply.body().deserialize::<OwnedStructure>().ok()?;
+    connector_of_primary(&state.0)
+}
+
+/// The connector of the logical monitor flagged `primary` in the reply of
+/// `GetCurrentState`: `(serial monitors logical-monitors properties)`, a
+/// logical monitor being `(x y scale transform primary specs properties)`
+/// and a spec `(connector vendor product serial)`.
+fn connector_of_primary(state: &Structure<'_>) -> Option<String> {
+    let logical = state.fields().get(2)?.downcast_ref::<Array>().ok()?;
+    for monitor in logical.inner() {
+        let Ok(monitor) = monitor.downcast_ref::<Structure>() else {
+            continue;
+        };
+        let fields = monitor.fields();
+        let is_primary = fields.get(4)?.downcast_ref::<bool>().ok()?;
+        if !is_primary {
+            continue;
+        }
+        // Mirrored monitors are listed in the same logical monitor.
+        let specs = fields.get(5)?.downcast_ref::<Array>().ok()?;
+        let spec = specs.inner().first()?.downcast_ref::<Structure>().ok()?;
+        return spec.fields().first()?.downcast_ref::<String>().ok();
+    }
+    None
+}
+
+/// Names of the compositor's `wl_output`s, in the order it announces them
+/// (the order winit lists the monitors in), through a Wayland connection of
+/// our own: the main window's event loop is not reachable from here. An
+/// output whose name is unknown (a compositor without `wl_output` v4) is
+/// listed empty, to keep the others at their index. `None` without a
+/// Wayland connection (or when it failed).
+fn output_names() -> Option<Vec<String>> {
+    use wayland_client::protocol::wl_output::{self, WlOutput};
+    use wayland_client::protocol::wl_registry::{self, WlRegistry};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+
+    #[derive(Default)]
+    struct Outputs {
+        /// The bound outputs, in the order they were announced (kept alive
+        /// until their events arrived).
+        outputs: Vec<WlOutput>,
+        /// One entry per bound output, by the index that is its user data.
+        names: Vec<Option<String>>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for Outputs {
+        fn event(
+            state: &mut Self,
+            registry: &WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface != WlOutput::interface().name {
+                    return;
+                }
+                let index = state.names.len();
+                // Bound right away, so that the events of the outputs arrive
+                // in this order.
+                let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, index);
+                state.outputs.push(output);
+                state.names.push(None);
+            }
+        }
+    }
+
+    impl Dispatch<WlOutput, usize> for Outputs {
+        fn event(
+            state: &mut Self,
+            _: &WlOutput,
+            event: wl_output::Event,
+            index: &usize,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event {
+                if let Some(slot) = state.names.get_mut(*index) {
+                    *slot = Some(name);
+                }
+            }
+        }
+    }
+
+    let conn = Connection::connect_to_env().ok()?;
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut state = Outputs::default();
+    // One round trip for the globals (and the binds sent for them), one for
+    // the events of the bound outputs.
+    queue.roundtrip(&mut state).ok()?;
+    queue.roundtrip(&mut state).ok()?;
+    Some(
+        state
+            .names
+            .into_iter()
+            .map(|name| name.unwrap_or_default())
+            .collect(),
+    )
 }
 
 /// The job file is scratch for the helper, so it lives in the temp dir and
@@ -308,7 +544,7 @@ mod tests {
     fn host(kind: Helper) -> (PopupHost, Arc<Mutex<Vec<String>>>) {
         let started = Arc::new(Mutex::new(Vec::new()));
         let started_in_spawn = Arc::clone(&started);
-        let host = PopupHost::with_spawner(Box::new(move |active, _| {
+        let host = PopupHost::with_spawner(Box::new(move |active, _, _| {
             started_in_spawn
                 .lock()
                 .unwrap()
@@ -408,7 +644,7 @@ mod tests {
         // The first helper exits by itself (late), the following ones stay up.
         let started = Arc::new(Mutex::new(0));
         let started_in_spawn = Arc::clone(&started);
-        let mut host = PopupHost::with_spawner(Box::new(move |active, _| {
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _| {
             let first = {
                 let mut count = started_in_spawn.lock().unwrap();
                 let first = *count == 0;
@@ -459,6 +695,63 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_start_does_not_stick_to_the_next_popup() {
+        // "first" cannot start its helper, every other popup can.
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let started_in_spawn = Arc::clone(&started);
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _| {
+            started_in_spawn
+                .lock()
+                .unwrap()
+                .push(active.reminder.id.clone());
+            if active.reminder.id == "first" {
+                return Err(io::Error::other("cannot start"));
+            }
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            Ok(Worker {
+                child: command.spawn()?,
+                reminder_id: active.reminder.id.clone(),
+                job_path: PathBuf::new(),
+            })
+        }));
+        let popup = SharedPopup::default();
+        popup.lock().unwrap().show(reminder("first"), 1_000);
+        popup.lock().unwrap().show(reminder("second"), 2_000);
+        host.sync(&popup);
+        assert_eq!(host.failed, ["first"]);
+
+        // The next popup gets its own chance: its helper starts and runs.
+        popup.lock().unwrap().tick(61_000);
+        host.sync(&popup);
+        assert!(running(&mut host));
+        assert_eq!(*started.lock().unwrap(), ["first", "second"]);
+        assert!(host.failed.is_empty());
+        assert_eq!(shown_id(&popup.lock().unwrap()), Some("second"));
+    }
+
+    #[test]
+    fn a_failed_start_is_forgotten_once_its_popup_is_gone() {
+        let (mut host, started) = host(Helper::Failing);
+        let popup = SharedPopup::default();
+        popup.lock().unwrap().show(reminder("first"), 1_000);
+        host.sync(&popup);
+        assert_eq!(host.failed, ["first"]);
+
+        // No popup: nothing to remember.
+        popup.lock().unwrap().dismiss(2_000);
+        host.sync(&popup);
+        assert!(host.failed.is_empty());
+
+        // The next popup is tried (and fails) on its own.
+        popup.lock().unwrap().show(reminder("second"), 3_000);
+        host.sync(&popup);
+        assert_eq!(*started.lock().unwrap(), ["first", "second"]);
+        assert_eq!(host.failed, ["second"]);
+        assert_eq!(shown_id(&popup.lock().unwrap()), Some("second"));
+    }
+
+    #[test]
     fn stopping_the_host_stops_the_helper() {
         let (mut host, _) = host(Helper::Running);
         let popup = SharedPopup::default();
@@ -472,16 +765,17 @@ mod tests {
     }
 
     #[test]
-    fn a_job_keeps_the_remaining_display_time() {
+    fn a_job_keeps_the_remaining_display_time_and_the_monitor() {
         let mut popup = PopupState::default();
         popup.show(reminder("first"), 1_000);
         let active = popup.active.clone().unwrap();
 
-        let job = PopupJob::new(&active, 1_000);
+        let job = PopupJob::new(&active, 1_000, 2);
         assert_eq!(job.display_ms, 60_000);
         assert_eq!(job.config.message, "popup first");
+        assert_eq!(job.monitor, 2);
 
-        let job = PopupJob::new(&active, 31_000);
+        let job = PopupJob::new(&active, 31_000, 0);
         assert_eq!(job.display_ms, 30_000);
         let state = job.into_popup_state(40_000);
         assert_eq!(state.active.as_ref().unwrap().display_ms, 30_000);
@@ -492,5 +786,85 @@ mod tests {
         );
         // Not the main window's reminder: the helper never touches the app data.
         assert_ne!(state.active.as_ref().unwrap().reminder.id, "first");
+
+        // A job file written before the monitor was added still loads.
+        let old = r##"{"config":{"icon":"bolt","color":"#fff","message":"old","displayMs":60000},"display_ms":1000}"##;
+        let job: PopupJob = serde_json::from_str(old).expect("old job");
+        assert_eq!(job.display_ms, 1_000);
+        assert_eq!(job.monitor, 0);
+    }
+
+    #[test]
+    fn the_primary_connector_is_read_from_the_display_config_reply() {
+        use std::str::FromStr;
+        use zbus::zvariant::{Dict, Signature, StructureBuilder, Value};
+
+        let signature = |s: &str| Signature::from_str(s).expect("signature");
+        let spec = |connector: &str| {
+            StructureBuilder::new()
+                .add_field(connector.to_string())
+                .add_field("Vendor".to_string())
+                .add_field("Product".to_string())
+                .add_field("Serial".to_string())
+                .build()
+                .expect("spec")
+        };
+        let specs = |connectors: &[&str]| {
+            let mut specs = Array::new(&signature("(ssss)"));
+            for connector in connectors {
+                specs
+                    .append(Value::Structure(spec(connector)))
+                    .expect("spec");
+            }
+            specs
+        };
+        let props = || Value::Dict(Dict::new(&signature("s"), &signature("v")));
+        let logical = |x: i32, primary: bool, connectors: &[&str]| {
+            Value::Structure(
+                StructureBuilder::new()
+                    .add_field(x)
+                    .add_field(0)
+                    .add_field(1.0_f64)
+                    .add_field(0_u32)
+                    .add_field(primary)
+                    .add_field(specs(connectors))
+                    .append_field(props())
+                    .build()
+                    .expect("logical monitor"),
+            )
+        };
+        let state = |logicals: &[Value<'static>]| {
+            let mut list = Array::new(&signature("(iiduba(ssss)a{sv})"));
+            for monitor in logicals {
+                list.append(monitor.clone()).expect("logical monitor");
+            }
+            StructureBuilder::new()
+                .add_field(7_u32)
+                .add_field(Array::new(&signature("((ssss)a(siiddada{sv})a{sv})")))
+                .add_field(list)
+                .append_field(props())
+                .build()
+                .expect("state")
+        };
+
+        // The monitor flagged primary, not the first one.
+        let reply = state(&[
+            logical(0, false, &["HDMI-1"]),
+            logical(1920, true, &["DP-1", "DP-2"]),
+        ]);
+        assert_eq!(connector_of_primary(&reply).as_deref(), Some("DP-1"));
+
+        // No primary flag: nothing to go by.
+        let reply = state(&[logical(0, false, &["HDMI-1"])]);
+        assert!(connector_of_primary(&reply).is_none());
+
+        // Nothing in the reply: nothing to go by either.
+        let empty = StructureBuilder::new()
+            .add_field(7_u32)
+            .add_field(Array::new(&signature("((ssss)a(siiddada{sv})a{sv})")))
+            .add_field(Array::new(&signature("(iiduba(ssss)a{sv})")))
+            .build()
+            .expect("empty state");
+        assert!(connector_of_primary(&empty).is_none());
     }
 }

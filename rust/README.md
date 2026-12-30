@@ -82,13 +82,18 @@ still unverified (`PLAN_LINUX.md`).
   `WM_CLASS` class / Wayland app id, matching
   `packaging/linux/com.hhv.reminder.desktop` and the installed hicolor icons.
 - Reminder popup on Linux:
-  - **X11 session:** the popup covers every monitor, stays on top and keeps the
-    keyboard and pointer (Alt+Tab / Alt+F4 / clicks on other windows do nothing),
-    while the mouse can still move across all monitors. Close it with Esc or ✕.
-    A compositor is needed for the dimmed backdrop; without one the backdrop is
-    plain black.
-  - **Wayland session:** the popup is a plain borderless always-on-top window,
-    shown by a second `reminder` process that the app starts for each popup
+  - **X11 session:** the popup is an override-redirect window that no window
+    manager manages, so none can move, resize or make it the fullscreen window
+    of a single monitor: it covers every monitor, stays on top, is created
+    unshown and appears with its first frame painted, and keeps the keyboard
+    and pointer (Alt+Tab / Alt+F4 / clicks on other windows do nothing) while
+    the mouse can still move across all monitors. The card is centred on the
+    primary monitor. Close it with Esc or ✕. A compositor is needed for the
+    dimmed backdrop; without one the backdrop is plain black.
+  - **Wayland session:** the popup is a plain borderless always-on-top window
+    shown on the primary monitor (the one GNOME reports as primary, otherwise
+    the first output), shown by a second `reminder` process that the app
+    starts for each popup
     and that exits when the popup closes (a compositor may stop delivering
     frames to a window that is covered or minimized, so the popup cannot be
     painted from the main window's process). It closes with Esc, ✕ or its
@@ -98,9 +103,13 @@ still unverified (`PLAN_LINUX.md`).
     start only minimize the window; bring it back through the compositor's
     own task switcher (taskbar, overview, Alt+Tab), as the tray menu cannot
     restore it.
+  - The popup window repaints only as often as its countdown, clock and
+    progress bar need (full rate during its short intro, then a few frames per
+    second), so it does not keep a CPU core or a software renderer busy for
+    its whole display time.
   - Verified so far only on headless servers: X11 with openbox, metacity and
-    xfwm4, and Wayland with weston; see `PLAN_LINUX.md` for what is still
-    unverified.
+    xfwm4, and Wayland with weston (one and two outputs); see `PLAN_LINUX.md`
+    for what is still unverified.
 - Updates: the Linux build never offers the Windows portable `.exe`. The
   version check (click the version in the sidebar, or "Kiểm tra cập nhật")
   still reports a newer release, and the dialog then links to the release page

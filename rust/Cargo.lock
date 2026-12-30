@@ -3050,6 +3050,7 @@ dependencies = [
  "ureq",
  "usvg",
  "uuid",
+ "wayland-client",
  "windows-sys 0.101.0",
  "winreg",
  "x11rb",
