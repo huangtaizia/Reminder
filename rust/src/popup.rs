@@ -1331,6 +1331,18 @@ pub fn see_through_wayland() -> bool {
         })
 }
 
+/// Whether the see-through popup is asked to be one window covering every
+/// output (`REMINDER_SPAN_WINDOW` set) instead of a see-through one on
+/// primary monitor and fullscreen, black ones on the others. Off by
+/// default: a compositor does not tell a window where it put it, and on
+/// GNOME (a landscape monitor next to a portrait one) the window was not
+/// where the card and the dim were computed for, so the card was not
+/// centred on the primary monitor and the other one stayed uncovered.
+#[cfg(target_os = "linux")]
+pub fn span_window() -> bool {
+    std::env::var_os("REMINDER_SPAN_WINDOW").is_some()
+}
+
 /// The popup's window: borderless, transparent, always on top, covering the
 /// whole virtual screen (or fullscreen where the screen cannot be measured).
 ///
@@ -1506,7 +1518,7 @@ pub fn render_popup(
             // appear.
             popup.mark_shown(now);
         }
-        let close = draw_popup(&cctx, ui, &mut popup, icons, true);
+        let close = draw_popup(&cctx, ui, &mut popup, icons, true, None);
         if unshown {
             // Viewport commands run after this frame has been swapped, so
             // the window appears with its first frame on screen.
@@ -1549,6 +1561,21 @@ pub struct PopupJob {
     pub monitor: usize,
     #[serde(default = "default_card")]
     pub card: bool,
+    /// The size of a window covering every output and the centre of the
+    /// primary output in it (`None`: a window on one output).
+    #[serde(default)]
+    pub span: Option<([f32; 2], [f32; 4])>,
+}
+
+/// A job whose window covers every output: `size` is the window's size
+/// and `primary` the primary output's rectangle in it (`x y w h`), where
+/// the card goes.
+#[cfg(target_os = "linux")]
+impl PopupJob {
+    pub fn spanned(mut self, size: [f32; 2], primary: [f32; 4]) -> Self {
+        self.span = Some((size, primary));
+        self
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1565,6 +1592,7 @@ impl PopupJob {
             display_ms: active.display_ms - elapsed,
             monitor,
             card,
+            span: None,
         }
     }
 
@@ -1615,9 +1643,12 @@ pub(crate) fn draw_popup(
     popup: &mut PopupState,
     icons: &IconSet,
     card: bool,
+    // Centre of the primary output in the window (`None`: the window
+    // covers only that output, the card goes to its centre).
+    center: Option<egui::Pos2>,
 ) -> bool {
     let screen = cctx.content_rect();
-    let card_center = overlay::primary_center(screen);
+    let card_center = center.unwrap_or_else(|| overlay::primary_center(screen));
     let now = now_ms();
     let Some(active) = popup.active.as_ref() else {
         return false;

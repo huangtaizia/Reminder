@@ -65,9 +65,11 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
 
     let monitor = job.monitor;
     let card = job.card;
+    let span = job.span;
     crate::dlog!(
-        "Reminder: [build {}] popup helper started on monitor index {monitor} (card: {card}, pid {})",
+        "Reminder: [build {}] popup helper started on monitor index {monitor} (card: {card}, window over every output: {}, pid {})",
         crate::diag::BUILD,
+        span.is_some(),
         std::process::id()
     );
     // The compositor chooses the output of a plain fullscreen window by
@@ -78,7 +80,13 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
     // and a fullscreen window cannot be resized by the user anyway.
     let mut viewport = popup::popup_viewport_builder(1.0, Some(crate::app::load_window_icon()))
         .with_resizable(true);
-    if !popup::see_through_wayland() || !card {
+    if let Some((size, _)) = span {
+        // One window over every output: larger than any one of them, so
+        // the size is not clamped to the largest one.
+        viewport = viewport
+            .with_inner_size(egui::Vec2::new(size[0], size[1]))
+            .with_clamp_size_to_monitor_size(false);
+    } else if !popup::see_through_wayland() || !card {
         // (egui-winit shows a window with a monitor fullscreen, so it is
         // created on the right one only where fullscreen is wanted: also for
         // a monitor that is only dimmed on a desktop where the card's
@@ -112,6 +120,8 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 logged_size: None,
                 frame_started: Instant::now(),
                 last_wait_ms: 0,
+                span: span.map(|(size, _)| egui::Vec2::new(size[0], size[1])),
+                center: span.map(|(_, [x, y, w, h])| egui::pos2(x + w / 2.0, y + h / 2.0)),
             };
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -155,6 +165,11 @@ struct PopupWorker {
     /// measure how long frames take.
     frame_started: Instant,
     last_wait_ms: u64,
+    /// The size of a window covering every output, and the centre of the
+    /// primary output in it (where the card goes); `None` for a window on
+    /// one output.
+    span: Option<egui::Vec2>,
+    center: Option<egui::Pos2>,
 }
 
 /// The window of the helper as the compositor shows it, for the log.
@@ -256,7 +271,7 @@ impl eframe::App for PopupWorker {
         if let Some(shortcuts) = self.shortcuts.as_mut() {
             shortcuts.poll();
         }
-        let close = popup::draw_popup(&ctx, ui, &mut popup, &self.icons, self.card);
+        let close = popup::draw_popup(&ctx, ui, &mut popup, &self.icons, self.card, self.center);
         if close {
             popup.dismiss(now_ms());
         }
@@ -322,7 +337,7 @@ impl PopupWorker {
                 );
             }
         }
-        let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
+        let Some(monitor) = self.span.or_else(|| ctx.input(|i| i.viewport().monitor_size)) else {
             self.covers = Some(true);
             return;
         };
@@ -406,12 +421,34 @@ struct Worker {
 
 type SpawnWorker = Box<dyn FnMut(&ActivePopup, i64, usize, bool) -> io::Result<Worker>>;
 
+/// The window covering every output that the primary helper is started
+/// with (`None`: one window per output); set by `PopupHost::sync` before
+/// it starts the helpers.
+static SPAN: Mutex<Option<Span>> = Mutex::new(None);
+
 /// The monitors a popup has to cover: how many outputs the compositor has,
 /// and the primary one's index among them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct DisplayLayout {
     primary: usize,
     outputs: usize,
+    /// The rectangle covering every output (the bounding box of the layout,
+    /// `x y width height` in logical pixels, as the compositor reports the
+    /// outputs) and the primary output's rectangle, when both are known.
+    /// One transparent window as large as the bounding box then covers
+    /// every output on a desktop where a window cannot be put on a chosen
+    /// output (see `popup::see_through_wayland`).
+    span: Option<Span>,
+}
+
+/// The bounding box of all outputs and the primary output's rectangle in
+/// it, in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    /// Width and height of the bounding box.
+    size: [f32; 2],
+    /// The primary output's rectangle in the bounding box: `x y w h`.
+    primary: [f32; 4],
 }
 
 impl Default for DisplayLayout {
@@ -419,6 +456,7 @@ impl Default for DisplayLayout {
         Self {
             primary: 0,
             outputs: 1,
+            span: None,
         }
     }
 }
@@ -563,13 +601,27 @@ impl PopupHost {
         let layout = self.monitor.layout();
         let mut spawned = Vec::new();
         let mut primary_failed = false;
+        let span = if popup::see_through_wayland() && popup::span_window() {
+            layout.span
+        } else {
+            None
+        };
+        if let Ok(mut slot) = SPAN.lock() {
+            *slot = span;
+        }
         // Secondary outputs first, so the primary helper's window is mapped
-        // (and focused) last.
-        let order = (0..layout.outputs)
-            .filter(|monitor| *monitor != layout.primary)
-            .chain(std::iter::once(layout.primary));
-        for monitor in order {
-            let card = monitor == layout.primary;
+        // (and focused) last. With a window over every output there is no
+        // secondary helper: the one window covers them all.
+        let order = if span.is_some() {
+            vec![(layout.primary, true)]
+        } else {
+            (0..layout.outputs)
+                .filter(|monitor| *monitor != layout.primary)
+                .chain(std::iter::once(layout.primary))
+                .map(|monitor| (monitor, monitor == layout.primary))
+                .collect()
+        };
+        for (monitor, card) in order {
             match (self.spawn)(active, now, monitor, card) {
                 Ok(worker) => spawned.push(worker),
                 Err(err) => {
@@ -640,7 +692,16 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> i
         io::Error::new(io::ErrorKind::NotFound, "cannot find the path of this program")
     })?;
     let job_path = job_file_path();
-    let job = PopupJob::new(active, now, monitor, card);
+    let mut job = PopupJob::new(active, now, monitor, card);
+    // One window over every output instead (see `PopupHost::sync`): the
+    // card is drawn on the primary output.
+    if card {
+        if let Ok(slot) = SPAN.lock() {
+            if let Some(span) = *slot {
+                job = job.spanned(span.size, span.primary);
+            }
+        }
+    }
     let encoded = serde_json::to_vec(&job).map_err(io::Error::other)?;
     std::fs::write(&job_path, encoded)?;
     let child = match Command::new(exe)
@@ -658,9 +719,10 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> i
         }
     };
     crate::dlog!(
-        "Reminder: popup helper {} started for {:?} (monitor {monitor}, card {card})",
-        child.id(),
-        active.reminder.id
+                "Reminder: popup helper {} started for {:?} (monitor {monitor}, card {card}, window over every output: {})",
+                child.id(),
+                active.reminder.id,
+                job.span.is_some()
     );
     Ok(Worker {
         child,
@@ -677,13 +739,19 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> i
 /// desktop, no session bus, no match) the first output is the primary one;
 /// without any output (a compositor without `wl_output` v4) there is just one.
 fn display_layout() -> DisplayLayout {
-    let names = output_names().unwrap_or_default();
+    let outputs = outputs().unwrap_or_default();
+    let names: Vec<String> = outputs.iter().map(|output| output.name.clone()).collect();
     let connector = primary_connector();
-    let layout = layout_from(&names, connector.as_deref());
+    let mut layout = layout_from(&names, connector.as_deref());
+    layout.span = (!outputs.is_empty())
+        .then(|| span_from(&outputs, layout.primary))
+        .flatten();
     if connector.is_some() || !names.is_empty() {
         crate::dlog!(
-            "Reminder: primary monitor connector {connector:?}, outputs {names:?} -> {} output(s), primary {}",
-            layout.outputs, layout.primary
+            "Reminder: primary monitor connector {connector:?}, outputs {outputs:?} -> {} output(s), primary {}, bounding box {:?}",
+            layout.outputs,
+            layout.primary,
+            layout.span.map(|span| span.size)
         );
     }
     layout
@@ -698,7 +766,34 @@ fn layout_from(names: &[String], connector: Option<&str>) -> DisplayLayout {
         .and_then(|connector| names.iter().position(|name| name == connector))
         .filter(|index| *index < outputs)
         .unwrap_or(0);
-    DisplayLayout { primary, outputs }
+    DisplayLayout {
+        primary,
+        outputs,
+        span: None,
+    }
+}
+
+/// The bounding box of the outputs and the primary output's rectangle in
+/// it, `None` unless every output's rectangle is known.
+fn span_from(outputs: &[OutputInfo], primary: usize) -> Option<Span> {
+    let rects: Vec<[f32; 4]> = outputs.iter().map(|output| output.rect).collect::<Option<_>>()?;
+    let left = rects.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
+    let top = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+    let right = rects
+        .iter()
+        .map(|r| r[0] + r[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let bottom = rects
+        .iter()
+        .map(|r| r[1] + r[3])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let size = [right - left, bottom - top];
+    let p = *rects.get(primary)?;
+    let primary_rect = [p[0] - left, p[1] - top, p[2], p[3]];
+    (size[0] > 0.0 && size[1] > 0.0 && primary_rect[2] > 0.0 && primary_rect[3] > 0.0).then_some(Span {
+        size,
+        primary: primary_rect,
+    })
 }
 
 /// Connector of the monitor Mutter's DisplayConfig reports as primary
@@ -757,16 +852,46 @@ fn connector_of_primary(state: &Structure<'_>) -> Option<String> {
     None
 }
 
-/// Names of the compositor's `wl_output`s, in the order it announces them
-/// (the order winit lists the monitors in), through a Wayland connection of
-/// our own: the main window's event loop is not reachable from here. An
-/// output whose name is unknown (a compositor without `wl_output` v4) is
-/// listed empty, to keep the others at their index. `None` without a
-/// Wayland connection (or when it failed).
-fn output_names() -> Option<Vec<String>> {
+/// An output of the compositor: its `wl_output` name and, when known, its
+/// rectangle in the compositor's space (`x y width height`, logical
+/// pixels).
+#[derive(Clone, Debug, PartialEq)]
+struct OutputInfo {
+    name: String,
+    rect: Option<[f32; 4]>,
+}
+
+/// The compositor's outputs, in the order it announces them (the order
+/// winit lists the monitors in), through a Wayland connection of our own:
+/// the main window's event loop is not reachable from here. An output
+/// whose name is unknown (a compositor without `wl_output` v4) is listed
+/// with an empty name, to keep the others at its index; one whose
+/// rectangle is unknown (no xdg-output, no current mode) with `None`.
+/// `None` without a Wayland connection (or when it failed).
+fn outputs() -> Option<Vec<OutputInfo>> {
     use wayland_client::protocol::wl_output::{self, WlOutput};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
-    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+    use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+    use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{
+        self, ZxdgOutputV1,
+    };
+
+    /// What one output has told about itself so far.
+    #[derive(Default)]
+    struct Telling {
+        /// Position from `wl_output.geometry`.
+        origin: Option<(i32, i32)>,
+        /// Pixel size of the current mode.
+        mode: Option<(i32, i32)>,
+        scale: Option<i32>,
+        /// Position and size from xdg-output: exact with a scale that is
+        /// not a whole number too.
+        logical_origin: Option<(i32, i32)>,
+        logical_size: Option<(i32, i32)>,
+        name: Option<String>,
+        xdg: Option<ZxdgOutputV1>,
+    }
 
     #[derive(Default)]
     struct Outputs {
@@ -774,7 +899,21 @@ fn output_names() -> Option<Vec<String>> {
         /// until their events arrived).
         outputs: Vec<WlOutput>,
         /// One entry per bound output, by the index that is its user data.
-        names: Vec<Option<String>>,
+        tellings: Vec<Telling>,
+        manager: Option<ZxdgOutputManagerV1>,
+    }
+
+    impl Outputs {
+        fn rect(&self, index: usize) -> Option<[f32; 4]> {
+            let telling = self.tellings.get(index)?;
+            if let (Some((x, y)), Some((w, h))) = (telling.logical_origin, telling.logical_size) {
+                return Some([x as f32, y as f32, w as f32, h as f32]);
+            }
+            let scale = telling.scale?.max(1) as f32;
+            let (w, h) = telling.mode?;
+            let (x, y) = telling.origin?;
+            Some([x as f32, y as f32, w as f32 / scale, h as f32 / scale])
+        }
     }
 
     impl Dispatch<WlRegistry, ()> for Outputs {
@@ -792,15 +931,16 @@ fn output_names() -> Option<Vec<String>> {
                 version,
             } = event
             {
-                if interface != WlOutput::interface().name {
-                    return;
+                if interface == WlOutput::interface().name {
+                    let index = state.tellings.len();
+                    // Bound right away, so that the events of the outputs
+                    // arrive in this order.
+                    let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, index);
+                    state.outputs.push(output);
+                    state.tellings.push(Telling::default());
+                } else if interface == ZxdgOutputManagerV1::interface().name {
+                    state.manager = Some(registry.bind(name, version.min(3), qh, ()));
                 }
-                let index = state.names.len();
-                // Bound right away, so that the events of the outputs arrive
-                // in this order.
-                let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, index);
-                state.outputs.push(output);
-                state.names.push(None);
             }
         }
     }
@@ -814,11 +954,56 @@ fn output_names() -> Option<Vec<String>> {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            if let wl_output::Event::Name { name } = event {
-                if let Some(slot) = state.names.get_mut(*index) {
-                    *slot = Some(name);
+            let Some(telling) = state.tellings.get_mut(*index) else {
+                return;
+            };
+            match event {
+                wl_output::Event::Geometry { x, y, .. } => telling.origin = Some((x, y)),
+                wl_output::Event::Mode { flags, width, height, .. } => {
+                    if flags == WEnum::Value(wl_output::Mode::Current) {
+                        telling.mode = Some((width, height));
+                    }
                 }
+                wl_output::Event::Scale { factor } => telling.scale = Some(factor),
+                wl_output::Event::Name { name } => telling.name = Some(name),
+                _ => {}
             }
+        }
+    }
+
+    impl Dispatch<ZxdgOutputV1, usize> for Outputs {
+        fn event(
+            state: &mut Self,
+            _: &ZxdgOutputV1,
+            event: zxdg_output_v1::Event,
+            index: &usize,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let Some(telling) = state.tellings.get_mut(*index) else {
+                return;
+            };
+            match event {
+                zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                    telling.logical_origin = Some((x, y))
+                }
+                zxdg_output_v1::Event::LogicalSize { width, height } => {
+                    telling.logical_size = Some((width, height))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZxdgOutputManagerV1, ()> for Outputs {
+        fn event(
+            _: &mut Self,
+            _: &ZxdgOutputManagerV1,
+            _: <ZxdgOutputManagerV1 as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
         }
     }
 
@@ -831,11 +1016,27 @@ fn output_names() -> Option<Vec<String>> {
     // the events of the bound outputs.
     queue.roundtrip(&mut state).ok()?;
     queue.roundtrip(&mut state).ok()?;
+    // The manager is only known once the first round trip is over.
+    if let Some(manager) = &state.manager {
+        let outputs: Vec<WlOutput> = state.outputs.clone();
+        for (index, output) in outputs.iter().enumerate() {
+            let xdg = manager.get_xdg_output(output, &qh, index);
+            if let Some(telling) = state.tellings.get_mut(index) {
+                telling.xdg = Some(xdg);
+            }
+        }
+        queue.roundtrip(&mut state).ok()?;
+        queue.roundtrip(&mut state).ok()?;
+    }
     Some(
         state
-            .names
-            .into_iter()
-            .map(|name| name.unwrap_or_default())
+            .tellings
+            .iter()
+            .enumerate()
+            .map(|(index, telling)| OutputInfo {
+                name: telling.name.clone().unwrap_or_default(),
+                rect: state.rect(index),
+            })
             .collect(),
     )
 }
@@ -1466,22 +1667,22 @@ mod tests {
             .collect();
         assert_eq!(
             layout_from(&names, Some("DP-2")),
-            DisplayLayout { primary: 2, outputs: 3 }
+            DisplayLayout { primary: 2, outputs: 3, span: None }
         );
         // No primary reported, or a connector that is not among the outputs:
         // the first output.
         assert_eq!(
             layout_from(&names, None),
-            DisplayLayout { primary: 0, outputs: 3 }
+            DisplayLayout { primary: 0, outputs: 3, span: None }
         );
         assert_eq!(
             layout_from(&names, Some("eDP-1")),
-            DisplayLayout { primary: 0, outputs: 3 }
+            DisplayLayout { primary: 0, outputs: 3, span: None }
         );
         // A compositor without output names still has one output.
         assert_eq!(
             layout_from(&[], None),
-            DisplayLayout { primary: 0, outputs: 1 }
+            DisplayLayout { primary: 0, outputs: 1, span: None }
         );
     }
 
@@ -1500,7 +1701,7 @@ mod tests {
                 card,
             })
         }));
-        set_layout(&mut host, DisplayLayout { primary: 1, outputs: 3 });
+        set_layout(&mut host, DisplayLayout { primary: 1, outputs: 3, span: None });
         let popup = SharedPopup::default();
         popup.lock().unwrap().show(reminder("first"), 1_000);
         host.sync(&popup);
@@ -1536,7 +1737,7 @@ mod tests {
                 card,
             })
         }));
-        set_layout(&mut host, DisplayLayout { primary: 1, outputs: 2 });
+        set_layout(&mut host, DisplayLayout { primary: 1, outputs: 2, span: None });
         let popup = SharedPopup::default();
         popup.lock().unwrap().show(reminder("first"), 1_000);
         host.sync(&popup);
@@ -1575,7 +1776,7 @@ mod tests {
                 card,
             })
         }));
-        set_layout(&mut host, DisplayLayout { primary: 0, outputs: 2 });
+        set_layout(&mut host, DisplayLayout { primary: 0, outputs: 2, span: None });
         let popup = SharedPopup::default();
         popup.lock().unwrap().show(reminder("first"), 1_000);
         host.sync(&popup);
@@ -1621,7 +1822,7 @@ mod tests {
                 card,
             })
         }));
-        set_layout(&mut host, DisplayLayout { primary: 0, outputs: 2 });
+        set_layout(&mut host, DisplayLayout { primary: 0, outputs: 2, span: None });
         let popup = SharedPopup::default();
         popup.lock().unwrap().show(reminder("first"), 1_000);
         host.sync(&popup);
