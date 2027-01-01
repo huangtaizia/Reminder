@@ -295,7 +295,7 @@ impl PopupWorker {
         const MAX_TRIES: u8 = 6;
         // A window that must not be fullscreen may be kept a little shorter
         // than its monitor (GNOME's top bar, which stays above it).
-        let min_cover = if popup::see_through_wayland() { 0.94 } else { 0.98 };
+        let min_cover = if popup::see_through_wayland() { 0.98 } else { 0.98 };
         let rect = ctx.content_rect();
         if self.logged_size != Some((rect.width(), rect.height())) {
             self.logged_size = Some((rect.width(), rect.height()));
@@ -355,9 +355,6 @@ impl PopupWorker {
                 self.fullscreen_tries,
                 MAX_TRIES
             );
-            // (Sized by the compositor while maximized: the window is made
-            // a normal one first.)
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
                 monitor.x,
                 monitor.y,

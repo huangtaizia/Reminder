@@ -1370,17 +1370,16 @@ pub fn popup_viewport_builder(
             }
         }
         None if see_through_wayland() => {
-            // A plain window as large as the compositor allows a window to be,
-            // instead of a fullscreen one. Maximized from its creation: the
-            // compositor then sends the window its size before the first
-            // frame, so it never appears small and then grows (a window on
-            // Wayland cannot be hidden while it is sized). Its own size is
-            // the largest monitor's as well (eframe clamps the size asked for
-            // to it): a maximized window that is made a normal one again
-            // (see `PopupWorker::enforce_fullscreen`) returns to that size.
+            // A plain window as large as the largest monitor from its
+            // creation, instead of a fullscreen one: the first frame is
+            // painted at that size already, so the window never appears
+            // smaller (the part of the screen a compositor leaves to its
+            // bar or a dock) and then grows. eframe clamps the size asked
+            // for to the largest monitor. It is sized again when the
+            // compositor keeps it smaller than its monitor (a scale that is
+            // not a whole number), see `PopupWorker::enforce_fullscreen`.
             builder = builder
                 .with_fullscreen(false)
-                .with_maximized(true)
                 .with_inner_size([16384.0, 16384.0]);
         }
         None => {

@@ -18,7 +18,7 @@ macro_rules! dlog {
 /// are started by other processes, and a log has to show whether they run
 /// the program that was last installed.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub const BUILD: &str = "2027-01-01.8";
+pub const BUILD: &str = "2027-01-01.9";
 
 /// Prints `message` on stderr and appends it to the diagnostic log.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
