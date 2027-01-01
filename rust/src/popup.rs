@@ -187,8 +187,8 @@ mod overlay {
     /// Keep the popup above every other window, sized to the entire virtual
     /// desktop (all monitors), and re-claim the foreground if the user tries to
     /// switch away (Alt+Tab, Win+D, clicking another app, etc.). Returns true
-    /// while the popup still has to be shown (never here: it is mapped by its
-    /// first frame already, see `popup::render_popup` on X11).
+    /// while the popup still has to be shown (its window is still hidden;
+    // `popup::render_popup` shows it once its first frame is painted).
     pub fn enforce_popup() -> bool {
         let mut search = Search {
             pid: unsafe { GetCurrentProcessId() },
@@ -258,8 +258,10 @@ mod overlay {
             if fg != hwnd {
                 force_foreground(hwnd);
             }
+            // Still hidden: `render_popup` shows it once its first frame is
+            // painted.
+            IsWindowVisible(hwnd) == 0
         }
-        false
     }
 }
 
