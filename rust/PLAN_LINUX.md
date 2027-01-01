@@ -264,6 +264,12 @@ Báo lỗi: bấm “Xem trước” hoặc reminder bắn ra thì chỉ có m�
 
 **Chưa kiểm chứng**: máy ảo/GNOME thật của người dùng — ô đen có còn không sau khi fullscreen được áp dụng, máy còn treo không (nếu vẫn treo khi inhibitor đang chờ GNOME chấp nhận, nghi hộp thoại xin phép “Allow inhibiting shortcuts” đang mở), hiệu ứng nhịp vẽ thích ứng trên máy thật.
 
+**Đợt 3b** (báo lại: vẫn ô đen nhỏ, không full màn, Esc không đóng; chưa có log mới):
+
+4. **Xác nhận từ mã nguồn Mutter/GNOME Shell** (đọc `meta-wayland-xdg-shell.c`, `meta-wayland-inhibit-shortcuts*.c`, `inhibitShortcutsDialog.js` trên `main`): `xdg_toplevel.set_fullscreen` trước khi toplevel được map bị bỏ qua (`window == NULL`); sau khi map, `meta_window_make_fullscreen` áp dụng mọi lúc và ràng buộc min/max bị bỏ qua với cửa sổ Wayland đang fullscreen. Inhibitor trên GNOME mở hộp thoại **“Allow inhibiting shortcuts”** (ModalDialog → grab bàn phím/chuột của cả phiên) cho tới khi người dùng trả lời; nút **Deny gắn phím Esc** (nên Esc đầu tiên chỉ trả lời hộp thoại, không đóng popup), Allow/Deny được nhớ theo app có file `.desktop`; Answer lưu vào PermissionStore. Khả năng cao “treo máy” và “Esc không đóng” là do hộp thoại này.
+5. Thay đổi: (a) cửa sổ helper Wayland **không cố định kích thước** nữa (`with_resizable(true)`; trước winit gửi min=max=800×600); (b) **chỉ xin inhibitor khi cửa sổ đã phủ ≥98 % monitor** — nếu compositor không cho fullscreen thì không mở hộp thoại chặn cả phiên; (c) log thêm: `window now WxH pt` mỗi lần kích thước đổi, `[build …]` ở dòng khởi động service/helper (để biết tiến trình đang chạy bản mới), cảnh báo sau 8 s nếu inhibitor không được chấp nhận (nói về hộp thoại GNOME), cảnh báo khi hết 6 lần thử mà cửa sổ vẫn không phủ màn; (d) `service::executable()` bỏ hậu tố `“ (deleted)”` của `/proc/self/exe` sau khi nâng cấp gói — trước đây service cũ còn chạy không spawn được helper sau `dpkg -i`.
+6. Đã kiểm headless: `cargo test` 62/62 Linux, 43/43 Windows, build 0 warning; `swaytest2.sh` (Alt+Tab bị chặn, focus không đổi, Esc đóng cả hai helper), `svcpop.sh`, `debcheck.sh` 28/28.
+
 ---
 
 **Rủi ro chính**

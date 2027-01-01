@@ -119,6 +119,28 @@ impl ServiceLock {
     }
 }
 
+/// Path of this program, for starting its service, window and popup helper
+/// processes.
+///
+/// A running process keeps its old program when the package is upgraded
+/// (the file is replaced), and `/proc/self/exe` then names it with a
+/// " (deleted)" suffix that no longer opens; the suffix is dropped, so the
+/// new program at the same path is started.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn executable() -> Option<PathBuf> {
+    strip_deleted(std::env::current_exe().ok()?)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn strip_deleted(path: PathBuf) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    const DELETED: &str = " (deleted)";
+    if !name.ends_with(DELETED) {
+        return Some(path);
+    }
+    Some(path.with_file_name(&name[..name.len() - DELETED.len()]))
+}
+
 /// Starts the background service if it is not running yet. Returns true when
 /// a service answers on the socket.
 pub fn ensure_running() -> bool {
@@ -126,7 +148,7 @@ pub fn ensure_running() -> bool {
     if UnixStream::connect(&sock).is_ok() {
         return true;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = executable() else {
         return false;
     };
     let spawned = Command::new(exe)
@@ -366,7 +388,11 @@ pub fn run_service() -> eframe::Result {
         autostart_synced: false,
         running: true,
     };
-    crate::dlog!("Reminder: service started (pid {})", std::process::id());
+    crate::dlog!(
+        "Reminder: [build {}] service started (pid {})",
+        crate::diag::BUILD,
+        std::process::id()
+    );
     service.run(rx);
     Ok(())
 }
@@ -659,7 +685,7 @@ impl Service {
         if self.ui_child.is_some() {
             return;
         }
-        let Ok(exe) = std::env::current_exe() else {
+        let Some(exe) = executable() else {
             return;
         };
         match Command::new(exe)
@@ -699,5 +725,32 @@ impl Service {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_deleted;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_replaced_program_is_started_by_its_path() {
+        assert_eq!(
+            strip_deleted(PathBuf::from("/usr/bin/reminder (deleted)")),
+            Some(PathBuf::from("/usr/bin/reminder"))
+        );
+        assert_eq!(
+            strip_deleted(PathBuf::from("/opt/app/reminder")),
+            Some(PathBuf::from("/opt/app/reminder"))
+        );
+        assert_eq!(
+            strip_deleted(PathBuf::from("/usr/bin")),
+            Some(PathBuf::from("/usr/bin"))
+        );
+        assert_eq!(strip_deleted(PathBuf::from("/")), None);
+        assert_eq!(
+            strip_deleted(PathBuf::from("/tmp/x (deleted)/reminder")),
+            Some(PathBuf::from("/tmp/x (deleted)/reminder"))
+        );
     }
 }

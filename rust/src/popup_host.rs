@@ -66,14 +66,19 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
     let monitor = job.monitor;
     let card = job.card;
     crate::dlog!(
-        "Reminder: popup helper started on monitor index {monitor} (card: {card}, pid {})",
+        "Reminder: [build {}] popup helper started on monitor index {monitor} (card: {card}, pid {})",
+        crate::diag::BUILD,
         std::process::id()
     );
     // The compositor chooses the output of a plain fullscreen window by
     // itself (where the pointer or the focused window is), so the window is
     // shown on the monitor the main process picked instead.
+    // The window stays resizable: a window fixed to its default size
+    // (800x600) is a candidate for a compositor to keep out of fullscreen,
+    // and a fullscreen window cannot be resized by the user anyway.
     let viewport = popup::popup_viewport_builder(1.0, Some(crate::app::load_window_icon()))
-        .with_monitor(monitor);
+        .with_monitor(monitor)
+        .with_resizable(true);
     let options = crate::native_options(viewport);
     eframe::run_native(
         "Reminder",
@@ -95,6 +100,9 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 monitor,
                 fullscreen_tries: 0,
                 fullscreen_next_ms: 0,
+                covers: None,
+                uncovered_logged: false,
+                logged_size: None,
                 frame_started: Instant::now(),
                 last_wait_ms: 0,
             };
@@ -127,6 +135,15 @@ struct PopupWorker {
     monitor: usize,
     fullscreen_tries: u8,
     fullscreen_next_ms: i64,
+    /// Whether the window covers its monitor; the shortcuts inhibitor is
+    /// requested only then (a window that does not cover the screen must not
+    /// make the compositor ignore its shortcuts). `None` until known.
+    covers: Option<bool>,
+    /// Whether the log already says that the window never came to cover the
+    /// monitor, or that the compositor has not accepted the inhibitor.
+    uncovered_logged: bool,
+    /// The last window size written to the log.
+    logged_size: Option<(f32, f32)>,
     /// Start of the previous frame and the wait asked for before it, to
     /// measure how long frames take.
     frame_started: Instant,
@@ -181,6 +198,8 @@ impl eframe::App for PopupWorker {
                     self.card,
                     log_window(&ctx)
                 );
+                let rect = ctx.content_rect();
+                self.logged_size = Some((rect.width(), rect.height()));
                 // Give the compositor time to size the window itself.
                 self.fullscreen_next_ms = now_ms() + 400;
             }
@@ -199,8 +218,11 @@ impl eframe::App for PopupWorker {
         // away with Alt+Tab and the other compositor shortcuts. Requested
         // here and not at window creation so the window is already mapped
         // and focused (GNOME only asks its permission for the focused window,
-        // and remembers the answer for the app).
-        if self.shortcuts.is_none() && ctx.input(|i| i.focused) {
+        // and remembers the answer for the app). Only once the window covers
+        // its monitor: GNOME's permission dialog blocks the keyboard of the
+        // whole session until it is answered, which is only worth asking
+        // for a popup that really covers the screen.
+        if self.shortcuts.is_none() && self.covers != Some(false) && ctx.input(|i| i.focused) {
             if let Some((display, surface)) = self.surface.take() {
                 // SAFETY: the pointers came from the CreationContext of this
                 // window and the window is alive as long as this app runs.
@@ -261,14 +283,39 @@ impl PopupWorker {
     /// while the window does not cover it.
     fn enforce_fullscreen(&mut self, ctx: &egui::Context) {
         const MAX_TRIES: u8 = 6;
-        if self.fullscreen_tries >= MAX_TRIES || now_ms() < self.fullscreen_next_ms {
-            return;
+        let rect = ctx.content_rect();
+        if self.logged_size != Some((rect.width(), rect.height())) {
+            self.logged_size = Some((rect.width(), rect.height()));
+            if self.size_logged {
+                crate::dlog!(
+                    "Reminder: popup helper {}: window now {}x{} pt",
+                    std::process::id(),
+                    rect.width(),
+                    rect.height()
+                );
+            }
         }
         let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
+            self.covers = Some(true);
             return;
         };
-        let rect = ctx.content_rect();
-        if rect.width() >= monitor.x * 0.98 && rect.height() >= monitor.y * 0.98 {
+        self.covers = Some(rect.width() >= monitor.x * 0.98 && rect.height() >= monitor.y * 0.98);
+        if self.fullscreen_tries >= MAX_TRIES || now_ms() < self.fullscreen_next_ms {
+            if self.fullscreen_tries >= MAX_TRIES
+                && self.covers == Some(false)
+                && !self.uncovered_logged
+            {
+                self.uncovered_logged = true;
+                crate::dlog!(
+                    "Reminder: popup helper {}: the compositor kept the window at {}x{} pt; it does not cover the monitor, so the shortcuts are not inhibited",
+                    std::process::id(),
+                    rect.width(),
+                    rect.height()
+                );
+            }
+            return;
+        }
+        if self.covers == Some(true) {
             if self.fullscreen_tries > 0 {
                 self.fullscreen_tries = MAX_TRIES;
                 crate::dlog!(
@@ -543,7 +590,9 @@ fn shown_id(popup: &PopupState) -> Option<&str> {
 
 /// Starts the helper for the active popup on one output.
 fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> io::Result<Worker> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::service::executable().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "cannot find the path of this program")
+    })?;
     let job_path = job_file_path();
     let job = PopupJob::new(active, now, monitor, card);
     let encoded = serde_json::to_vec(&job).map_err(io::Error::other)?;
@@ -770,6 +819,8 @@ fn job_file_path() -> PathBuf {
 /// once per application whether it may inhibit shortcuts and remembers the
 /// answer.
 mod wayland_shortcuts {
+    use std::time::Instant;
+
     use raw_window_handle::{
         HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
     };
@@ -826,6 +877,7 @@ mod wayland_shortcuts {
         active: Vec<ObjectId>,
         inhibitors: usize,
         reported: Option<usize>,
+        unanswered_logged: bool,
     }
 
     impl Dispatch<WlRegistry, ()> for Bound {
@@ -896,6 +948,9 @@ mod wayland_shortcuts {
         conn: Connection,
         queue: EventQueue<Bound>,
         state: Bound,
+        /// When the inhibitor was requested, to notice a compositor that
+        /// does not answer (GNOME waits for the user's permission).
+        requested: Instant,
         #[allow(dead_code)]
         registry: WlRegistry,
         #[allow(dead_code)]
@@ -918,11 +973,25 @@ mod wayland_shortcuts {
             let active = self.state.active.len();
             if self.state.reported != Some(active) {
                 self.state.reported = Some(active);
+                if active == 0 && self.state.inhibitors > 0 {
+                    self.state.unanswered_logged = false;
+                }
                 crate::dlog!(
                     "Reminder: popup helper {}: keyboard shortcuts inhibitor active on {} of {} seat(s)",
                     std::process::id(),
                     active,
                     self.state.inhibitors
+                );
+            }
+            if active == 0
+                && self.state.inhibitors > 0
+                && !self.state.unanswered_logged
+                && self.requested.elapsed().as_secs() >= 8
+            {
+                self.state.unanswered_logged = true;
+                crate::dlog!(
+                    "Reminder: popup helper {}: the compositor has not accepted the shortcuts inhibitor: on GNOME, the popup is blocked until the dialog \"Allow inhibiting shortcuts\" is answered (Allow is remembered for the app)",
+                    std::process::id()
                 );
             }
         }
@@ -1020,10 +1089,12 @@ mod wayland_shortcuts {
         Some(ShortcutGuard {
             conn,
             queue,
+            requested: Instant::now(),
             state: Bound {
                 active: Vec::new(),
                 inhibitors: inhibitors.len(),
                 reported: None,
+                unanswered_logged: false,
             },
             registry,
             surface,
