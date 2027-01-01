@@ -101,7 +101,10 @@ still unverified (`PLAN_LINUX.md`).
     or minimized, so the popup cannot be painted from the main window's
     process). The primary monitor (the one GNOME reports as primary, otherwise
     the first output) draws the card and the dimmed backdrop; the other
-    monitors only dim, so no monitor stays clickable. Every helper asks the
+    monitors only dim, so no monitor stays clickable. The helper windows are
+    transparent (32 % black over the windows beneath, which stay visible);
+    the card is shown at its final size from its first frame and only fades
+    in. Every helper asks the
     compositor, through `zwp_keyboard_shortcuts_inhibit_v1`, to ignore its own
     keyboard shortcuts while that helper has focus, so Alt+Tab and the other
     compositor shortcuts are delivered to the popup instead of switching

@@ -163,8 +163,11 @@ fn log_window(ctx: &egui::Context) -> String {
 }
 
 impl eframe::App for PopupWorker {
+    /// Nothing is painted under the dim backdrop: the window is transparent
+    /// (`with_transparent`), so the windows beneath stay visible through it.
+    /// The app's own background colour here would hide them completely.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        crate::app::clear_color()
+        [0.0; 4]
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

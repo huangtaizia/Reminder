@@ -270,6 +270,12 @@ Báo lỗi: bấm “Xem trước” hoặc reminder bắn ra thì chỉ có m�
 5. Thay đổi: (a) cửa sổ helper Wayland **không cố định kích thước** nữa (`with_resizable(true)`; trước winit gửi min=max=800×600); (b) **chỉ xin inhibitor khi cửa sổ đã phủ ≥98 % monitor** — nếu compositor không cho fullscreen thì không mở hộp thoại chặn cả phiên; (c) log thêm: `window now WxH pt` mỗi lần kích thước đổi, `[build …]` ở dòng khởi động service/helper (để biết tiến trình đang chạy bản mới), cảnh báo sau 8 s nếu inhibitor không được chấp nhận (nói về hộp thoại GNOME), cảnh báo khi hết 6 lần thử mà cửa sổ vẫn không phủ màn; (d) `service::executable()` bỏ hậu tố `“ (deleted)”` của `/proc/self/exe` sau khi nâng cấp gói — trước đây service cũ còn chạy không spawn được helper sau `dpkg -i`.
 6. Đã kiểm headless: `cargo test` 62/62 Linux, 43/43 Windows, build 0 warning; `swaytest2.sh` (Alt+Tab bị chặn, focus không đổi, Esc đóng cả hai helper), `svcpop.sh`, `debcheck.sh` 28/28.
 
+**Đợt 4** (log bản `733f7d4`: helper đã fullscreen 2560×1440, inhibitor active 1/1 — lỗi full màn đã hết; user yêu cầu nền chỉ mờ nhẹ, bỏ hiệu ứng phóng to thẻ):
+
+1. Nền quá tối: helper Wayland dùng `clear_color()` màu nền đặc của app phía dưới lớp mờ → không thấy cửa sổ bên dưới. Sửa: `PopupWorker::clear_color` trả về trong suốt (`[0.0; 4]`, cửa sổ đã `with_transparent`), chỉ còn lớp mờ 32 % đen vẽ bằng egui.
+2. Bỏ animation scale/slide của thẻ (`ease_out_back_card`, `TSTransform`): thẻ hiện đúng kích thước/vị trí ngay từ khung đầu, chỉ giữ fade-in 180 ms của lớp nền.
+3. Headless: `wl6.sh` (weston X11 backend không vẽ gì dưới cửa sổ fullscreen nên pixel nền = đen thay vì màu nền cũ; đã chỉnh probe), `swaytest2.sh`, `svcpop.sh` đạt; `debcheck.sh` 28/28 (đã chỉnh probe màu tương tự). Chưa kiểm trên GNOME thật.
+
 ---
 
 **Rủi ro chính**

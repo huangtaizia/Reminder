@@ -2,7 +2,6 @@ use crate::icons::IconSet;
 use crate::model::{Reminder, ReminderConfig, ReminderSchedule};
 use crate::scheduler::now_ms;
 use crate::theme;
-use egui::emath::TSTransform;
 use egui::epaint::FontFamily;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -1277,15 +1276,6 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-/// Approximation of cubic-bezier(0.34, 1.3, 0.64, 1).
-fn ease_out_back_card(t: f32) -> f32 {
-    // Overshoot slightly for the springy CSS cardIn animation.
-    let c1 = 1.05;
-    let c3 = c1 + 1.0;
-    let u = t - 1.0;
-    1.0 + c3 * u * u * u + c1 * u * u
-}
-
 fn fmt_countdown(remain_ms: i64) -> String {
     if remain_ms <= 0 {
         return "00:00".to_string();
@@ -1604,8 +1594,6 @@ pub(crate) fn draw_popup(
     let elapsed = (now - active.start_at_ms).max(0);
     let fade = ((elapsed as f32) / 180.0).clamp(0.0, 1.0);
     let fade = ease_out(fade);
-    let card_in = (((elapsed.saturating_sub(16)) as f32) / 220.0).clamp(0.0, 1.0);
-    let card_t = ease_out_back_card(card_in);
 
     // Backdrop
     let backdrop = ui.painter().clone().with_clip_rect(screen);
@@ -1870,12 +1858,8 @@ pub(crate) fn draw_popup(
         );
     }
 
-    // Scale + translate the card layer around its center.
-    let scale = 0.92 + 0.08 * card_t;
-    let offset_y = 8.0 * (1.0 - card_t);
-    let c = card_rect.center();
-    let translation = Vec2::new(c.x * (1.0 - scale), c.y * (1.0 - scale) + offset_y);
-    cctx.transform_layer_shapes(layer, TSTransform::new(translation, scale));
+    // The card is drawn at its final size and place from its first frame:
+    // it only fades in (no scale or slide-in animation).
 
     // Input: only Esc or the ✕ button closes the popup. Clicks anywhere
     // else are ignored; otherwise it closes when its display time runs
