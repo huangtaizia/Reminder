@@ -1372,18 +1372,18 @@ pub fn popup_viewport_builder(
 }
 
 /// How the popup window asks to be painted: at full rate while the intro
-/// animation plays, then only as often as the countdown, the clock, the
-/// blinking of the last seconds and the progress bar need a new frame. A
-/// continuous repaint of a window covering every monitor kept the CPU (or
-/// a software renderer) busy for the whole display time.
-pub(crate) fn repaint_delay(elapsed_ms: i64, remain_ms: i64) -> Option<Duration> {
+/// animation plays, then at 30 fps so the progress bar, the blinking of the
+/// last seconds and the countdown move smoothly.
+pub(crate) fn repaint_delay(elapsed_ms: i64, _remain_ms: i64) -> Option<Duration> {
     const INTRO_MS: i64 = 450;
+    /// ~30 fps: the progress bar is 478 pt wide over 60 s (8 pt/s), so a
+    /// 33 ms step moves it by a quarter of a point; the earlier 100/250 ms
+    /// steps (4-10 fps) made it jump.
+    const STEP_MS: u64 = 33;
     if elapsed_ms < INTRO_MS {
         None
-    } else if remain_ms <= 10_000 {
-        Some(Duration::from_millis(100))
     } else {
-        Some(Duration::from_millis(250))
+        Some(Duration::from_millis(STEP_MS))
     }
 }
 
@@ -1420,6 +1420,19 @@ pub(crate) fn request_popup_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: 
     }
 }
 
+/// Asks for the next frame of a helper that only draws the dim backdrop on
+/// another monitor: the popup's fade-in while it plays, then one wake-up
+/// when the display time ends (there is no card or progress bar to animate).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn request_dim_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: i64) {
+    const FADE_MS: i64 = 450;
+    if elapsed_ms < FADE_MS {
+        cctx.request_repaint();
+    } else {
+        cctx.request_repaint_after(Duration::from_millis(remain_ms.max(0) as u64));
+    }
+}
+
 /// Show the popup in an *immediate* viewport, painted inside the main
 /// window's pass. Returns true while there is still something to show (popup
 /// active before rendering).
@@ -1452,7 +1465,7 @@ pub fn render_popup(
             // appear.
             popup.mark_shown(now);
         }
-        let close = draw_popup(&cctx, ui, &mut popup, icons);
+        let close = draw_popup(&cctx, ui, &mut popup, icons, true);
         if unshown {
             // Viewport commands run after this frame has been swapped, so
             // the window appears with its first frame on screen.
@@ -1482,8 +1495,10 @@ pub fn render_popup(
 /// reminder, reduced to what the popup paints. The helper starts its own
 /// timer when its window appears, shortened by the time already spent, so
 /// its fade-in plays and it ends on the same instant as the main window's
-/// timer. `monitor` is the primary monitor's index among the compositor's
-/// outputs, where the helper shows its window.
+/// timer. `monitor` is the compositor output the helper's window covers: the
+/// primary monitor's index for the helper that draws the card (`card`), every
+/// other output for the helpers that only dim it (so clicks there cannot
+/// reach the windows underneath).
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PopupJob {
@@ -1491,16 +1506,24 @@ pub struct PopupJob {
     pub display_ms: i64,
     #[serde(default)]
     pub monitor: usize,
+    #[serde(default = "default_card")]
+    pub card: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn default_card() -> bool {
+    true
 }
 
 #[cfg(target_os = "linux")]
 impl PopupJob {
-    pub fn new(active: &ActivePopup, now: i64, monitor: usize) -> Self {
+    pub fn new(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> Self {
         let elapsed = active.elapsed_ms(now).clamp(0, active.display_ms);
         Self {
             config: active.reminder.config.clone(),
             display_ms: active.display_ms - elapsed,
             monitor,
+            card,
         }
     }
 
@@ -1543,7 +1566,15 @@ fn bar_clip_coverage(x: f32, y: f32, bar_w: f32, inner_h: f32, progress_h: f32) 
 }
 
 /// Paint the popup card. Returns true if the user asked to close it (Esc or ✕).
-pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons: &IconSet) -> bool {
+/// With `card` false only the dim backdrop is painted (a helper covering a
+/// secondary monitor), and only Esc closes the popup.
+pub(crate) fn draw_popup(
+    cctx: &Context,
+    ui: &Ui,
+    popup: &mut PopupState,
+    icons: &IconSet,
+    card: bool,
+) -> bool {
     let screen = cctx.content_rect();
     let card_center = overlay::primary_center(screen);
     let now = now_ms();
@@ -1559,6 +1590,12 @@ pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons:
     // Backdrop
     let backdrop = ui.painter().clone().with_clip_rect(screen);
     backdrop.rect_filled(screen, CornerRadius::ZERO, theme::rgba(0, 0, 0, (0.32 * fade * 255.0) as u8));
+    if !card {
+        // Dimming helper for another monitor: no card, no ✕ button; a click
+        // anywhere on that monitor is swallowed (the surface covers it) and
+        // Esc closes the popup like on the primary one.
+        return cctx.input(|i| i.key_pressed(egui::Key::Escape));
+    }
 
     let card_w = (screen.width() - 32.0).clamp(300.0, 480.0);
     let border = 1.0_f32;
@@ -1785,8 +1822,12 @@ pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons:
     if fill_w > 0.5 {
         let fill_rect = Rect::from_min_max(track.min, Pos2::new(track.left() + fill_w, track.bottom()));
         let fw = fill_rect.width();
+        // The texture is cached by this seed; key it on the rounded logical
+        // width so a 30 fps repaint does not bake and upload a new gradient
+        // for every sub-pixel step (the image itself is still drawn at the
+        // exact width).
         let seed = ((card_h * 100.0) as u64)
-            ^ (((fw * 1000.0) as u64) << 32)
+            ^ (((fw.round().max(0.0) as u64)) << 32)
             ^ 0x9E37_79B9_7F4A_7C15;
         theme::linear_gradient_masked(
             &p,
@@ -2034,14 +2075,17 @@ mod tests {
     }
 
     #[test]
-    fn the_popup_is_painted_at_full_rate_only_during_its_intro() {
+    fn the_popup_is_painted_at_full_rate_during_its_intro_and_then_smoothly() {
         use std::time::Duration;
         assert_eq!(repaint_delay(0, 60_000), None);
         assert_eq!(repaint_delay(449, 60_000), None);
-        assert_eq!(repaint_delay(450, 60_000), Some(Duration::from_millis(250)));
-        // The blinking of the last seconds needs finer steps.
-        assert_eq!(repaint_delay(50_000, 10_000), Some(Duration::from_millis(100)));
-        assert_eq!(repaint_delay(60_000, 0), Some(Duration::from_millis(100)));
+        // 30 fps after the intro, so the progress bar does not jump in
+        // 100/250 ms steps.
+        assert_eq!(repaint_delay(450, 60_000), Some(Duration::from_millis(33)));
+        // The blinking of the last seconds and the countdown keep the same
+        // smooth cadence.
+        assert_eq!(repaint_delay(50_000, 10_000), Some(Duration::from_millis(33)));
+        assert_eq!(repaint_delay(60_000, 0), Some(Duration::from_millis(33)));
     }
 
     #[test]

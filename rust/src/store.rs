@@ -91,6 +91,57 @@ fn legacy_paths() -> Vec<PathBuf> {
     out
 }
 
+/// Serializes state read-modify-write cycles between the tray service and
+/// the window process (Linux). On other platforms there is one process, so
+/// this is a no-op.
+struct StateLock {
+    #[cfg(target_os = "linux")]
+    _file: fs::File,
+}
+
+#[cfg(target_os = "linux")]
+fn lock_state() -> Option<StateLock> {
+    use std::os::unix::io::AsRawFd;
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("state.lock"))
+        .ok()?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+    Some(StateLock { _file: file })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lock_state() -> Option<StateLock> {
+    Some(StateLock {})
+}
+
+/// State modification stamp used by the tray service and the window process
+/// to notice changes made by the other one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn state_stamp() -> Option<(u64, u64, u64)> {
+    let meta = fs::metadata(state_path()).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((modified.as_secs(), u64::from(modified.subsec_nanos()), meta.len()))
+}
+
 fn read_valid_state(path: &Path) -> Option<PersistedState> {
     let raw = fs::read_to_string(path).ok()?;
     let parsed: PersistedState = serde_json::from_str(&raw).ok()?;
@@ -125,7 +176,11 @@ pub fn migrate_if_needed() {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(&parsed) {
-            let tmp = target.with_extension("json.tmp");
+            let tmp = target.with_file_name(format!(
+                "state.json.{}.{}.migrate.tmp",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
             if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, &target).is_ok() {
                 let bak = legacy.with_extension("json.bak");
                 let _ = fs::rename(&legacy, bak);
@@ -136,11 +191,16 @@ pub fn migrate_if_needed() {
 }
 
 pub fn read_state() -> PersistedState {
+    let _guard = lock_state();
+    read_state_locked()
+}
+
+fn read_state_locked() -> PersistedState {
     migrate_if_needed();
     read_valid_state(&state_path()).unwrap_or_default()
 }
 
-pub fn write_state(state: &PersistedState) {
+fn write_state_locked(state: &PersistedState) {
     let p = state_path();
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
@@ -148,40 +208,60 @@ pub fn write_state(state: &PersistedState) {
     let Ok(json) = serde_json::to_string_pretty(state) else {
         return;
     };
-    let tmp = PathBuf::from(format!("{}.tmp", p.display()));
+    // Unique scratch name: two processes may write (the service disables a
+    // fired one-shot reminder while the window edits another one).
+    let tmp = p.with_file_name(format!(
+        "state.json.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     if fs::write(&tmp, json).is_ok() {
-        let _ = fs::rename(&tmp, &p);
+        if fs::rename(&tmp, &p).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn write_state(state: &PersistedState) {
+    let _guard = lock_state();
+    write_state_locked(state);
+}
+
 pub fn upsert_reminder(reminder: &Reminder) -> PersistedState {
-    let mut state = read_state();
+    let _guard = lock_state();
+    let mut state = read_state_locked();
     if let Some(idx) = state.reminders.iter().position(|r| r.id == reminder.id) {
         state.reminders[idx] = reminder.clone();
     } else {
         state.reminders.insert(0, reminder.clone());
     }
-    write_state(&state);
+    write_state_locked(&state);
     state
 }
 
 pub fn delete_reminder(id: &str) -> PersistedState {
-    let mut state = read_state();
+    let _guard = lock_state();
+    let mut state = read_state_locked();
     state.reminders.retain(|r| r.id != id);
-    write_state(&state);
+    write_state_locked(&state);
     state
 }
 
 pub fn set_settings(patch: &SettingsPatch) -> PersistedState {
-    let mut state = read_state();
+    let _guard = lock_state();
+    let mut state = read_state_locked();
     state.settings.apply(patch);
-    write_state(&state);
+    write_state_locked(&state);
     state
 }
 
 pub fn reset_all() -> PersistedState {
+    let _guard = lock_state();
     let next = PersistedState::default();
-    write_state(&next);
+    write_state_locked(&next);
     next
 }
 

@@ -40,6 +40,13 @@ zbus = { version = "5", default-features = false, features = ["blocking-api"] }
 # Already in the tree through winit; used directly to tell the outputs of a
 # Wayland compositor apart (which one is the primary monitor).
 wayland-client = "0.31"
+# The popup helper shares winit's libwayland display and surface pointers.
+wayland-backend = { version = "0.3", features = ["client_system"] }
+# Keyboard shortcuts inhibit (the helper window has to keep Alt+Tab and
+# friends while it is focused on Wayland).
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+# Advisory file locks (`flock`) for the state file and the tray service.
+libc = "0.2"
 
 [profile.release]
 lto = "thin"

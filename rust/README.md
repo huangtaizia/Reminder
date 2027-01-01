@@ -90,19 +90,30 @@ still unverified (`PLAN_LINUX.md`).
     the mouse can still move across all monitors. The card is centred on the
     primary monitor. Close it with Esc or ✕. A compositor is needed for the
     dimmed backdrop; without one the backdrop is plain black.
-  - **Wayland session:** the popup is a plain borderless always-on-top window
-    shown on the primary monitor (the one GNOME reports as primary, otherwise
-    the first output), shown by a second `reminder` process that the app
-    starts for each popup
-    and that exits when the popup closes (a compositor may stop delivering
-    frames to a window that is covered or minimized, so the popup cannot be
-    painted from the main window's process). It closes with Esc, ✕ or its
-    display time as usual, but the compositor does not allow apps to block
-    Alt+Tab or clicks elsewhere. Wayland does not let an app hide its window
-    or restore a minimized one, so "Chạy dưới khay hệ thống" and a minimized
-    start only minimize the window; bring it back through the compositor's
-    own task switcher (taskbar, overview, Alt+Tab), as the tray menu cannot
-    restore it.
+  - **Wayland session:** the popup is shown by one fullscreen borderless
+    helper process per monitor (started by the tray service when a popup
+    fires; a compositor may stop delivering frames to a window that is covered
+    or minimized, so the popup cannot be painted from the main window's
+    process). The primary monitor (the one GNOME reports as primary, otherwise
+    the first output) draws the card and the dimmed backdrop; the other
+    monitors only dim, so no monitor stays clickable. Every helper asks the
+    compositor, through `zwp_keyboard_shortcuts_inhibit_v1`, to ignore its own
+    keyboard shortcuts while that helper has focus, so Alt+Tab and the other
+    compositor shortcuts are delivered to the popup instead of switching
+    windows. GNOME asks "Allow inhibiting shortcuts" once per app and
+    remembers the answer for `com.hhv.reminder.desktop` (so the package's
+    `.desktop` file must be installed); if the compositor lacks the protocol
+    or the user denies it, the popup still works and only the shortcuts stay
+    with the compositor. Helpers close with Esc, ✕ or after their display
+    time.
+  - **Wayland hide-to-tray:** the app keeps a windowless tray service process
+    owning the tray icon, scheduler and popups, while the window is a separate
+    process. "Chạy dưới khay hệ thống" and a minimized start (`--autostart`
+    with "Khởi động thu nhỏ") close the window process, so the dock/taskbar no
+    longer shows its icon or "running" dot; the tray menu's "Mở Reminder"
+    opens a new window process (or shows the existing one) and "Thoát" stops
+    both. On X11, and on Wayland without a tray host, the single-window
+    behaviour is unchanged.
   - The countdown and the progress bar count from the moment the popup window
     is on screen, not from when the reminder fired, so both start full even if
     the window takes a moment to appear; the bar spans the whole width inside
@@ -112,8 +123,9 @@ still unverified (`PLAN_LINUX.md`).
     second), so it does not keep a CPU core or a software renderer busy for
     its whole display time.
   - Verified so far only on headless servers: X11 with openbox, metacity and
-    xfwm4, and Wayland with weston (one and two outputs); see `PLAN_LINUX.md`
-    for what is still unverified.
+    xfwm4, and Wayland with weston (one and two outputs), sway (two outputs,
+    shortcut inhibitor) and a fake StatusNotifierItem host (tray service
+    split); see `PLAN_LINUX.md` for what is still unverified.
 - Updates: the Linux build never offers the Windows portable `.exe`. The
   version check (click the version in the sidebar, or "Kiểm tra cập nhật")
   still reports a newer release, and the dialog then links to the release page

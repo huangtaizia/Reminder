@@ -105,6 +105,13 @@ pub struct ReminderApp {
     cache_message: String,
     icon_data: Arc<egui::IconData>,
     tray_events: Receiver<TrayEvent>,
+    /// Wayland: connection to the tray service (tray icon, scheduler and
+    /// popups live there, the window process only shows the UI).
+    #[cfg(target_os = "linux")]
+    link: Option<crate::service::LinkHandle>,
+    /// Last seen state file modification stamp (Wayland window process).
+    #[cfg(target_os = "linux")]
+    state_stamp: Option<(u64, u64, u64)>,
 }
 
 enum TrayEvent {
@@ -141,7 +148,12 @@ pub(crate) fn clear_color() -> [f32; 4] {
 }
 
 impl ReminderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, tray_available: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_hidden: bool,
+        tray_available: bool,
+        #[cfg(target_os = "linux")] ui_stream: Option<std::os::unix::net::UnixStream>,
+    ) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let wayland = popup::is_wayland();
@@ -150,6 +162,16 @@ impl ReminderApp {
             let session = if wayland { "Wayland" } else { "X11" };
             eprintln!("Reminder: {session} session, pid {}", std::process::id());
         }
+        // Wayland with a tray: the window process talks to the tray service
+        // and leaves scheduling, popups and the tray icon to it.
+        #[cfg(target_os = "linux")]
+        let link = ui_stream.and_then(|stream| {
+            crate::service::LinkHandle::attach(stream, cc.egui_ctx.clone()).ok()
+        });
+        #[cfg(target_os = "linux")]
+        let linked = link.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let linked = false;
         if start_hidden && !wayland {
             // eframe force-shows the root window after the first painted frame, so
             // explicitly hide it once more for --minimized / minimized autostart.
@@ -158,13 +180,15 @@ impl ReminderApp {
         let icons = Arc::new(IconSet::new(&cc.egui_ctx));
         let mut state = store::read_state();
         let mut scheduler = Scheduler::new();
-        scheduler.reschedule_all(&mut state);
+        if !linked {
+            scheduler.reschedule_all(&mut state);
+        }
         // `tray-icon` does not wake the winit event loop by itself. Forward its
         // events through our own channel and request an egui repaint from the
         // handler thread, which wakes the event loop even while the window is
         // hidden in the tray.
         let (tray_tx, tray_rx) = mpsc::channel::<TrayEvent>();
-        {
+        if !linked {
             let tx = tray_tx.clone();
             let ctx = cc.egui_ctx.clone();
             MenuEvent::set_event_handler(Some(Arc::new(move |event| {
@@ -172,11 +196,15 @@ impl ReminderApp {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             })));
             let ctx = cc.egui_ctx.clone();
+            let tray_tx = tray_tx.clone();
             TrayIconEvent::set_event_handler(Some(move |event| {
                 let _ = tray_tx.send(TrayEvent::Icon(event));
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }));
         }
+        drop(tray_tx);
+        #[cfg(target_os = "linux")]
+        let state_stamp = if linked { store::state_stamp() } else { None };
         Self {
             state,
             scheduler,
@@ -193,25 +221,80 @@ impl ReminderApp {
             update_badge: false,
             icons,
             started_at: Instant::now(),
-            version_saved: false,
-            autostart_synced: false,
-            tray_created: false,
+            version_saved: linked,
+            autostart_synced: linked,
+            tray_created: linked,
             auto_update_started: false,
             tray: None,
             tray_available,
             popup: SharedPopup::default(),
             #[cfg(target_os = "linux")]
-            popup_host: popup::runs_in_helper()
+            popup_host: (popup::runs_in_helper() && !linked)
                 .then(crate::popup_host::PopupHost::new),
-            // On Wayland the window is only ever minimized, so it keeps
-            // painting its content (see `hide_main_window`).
-            root_visible: !start_hidden || wayland,
-            minimize_when_mapped: start_hidden && wayland,
+            // On Wayland without a tray host the window is only ever
+            // minimized, so it keeps painting its content (see
+            // `hide_main_window`). The linked window process exits instead.
+            root_visible: !start_hidden || (wayland && !linked),
+            minimize_when_mapped: start_hidden && wayland && !linked,
             quitting: false,
             popup_viewport_alive: false,
             cache_message: String::new(),
             icon_data: load_window_icon(),
             tray_events: tray_rx,
+            #[cfg(target_os = "linux")]
+            link,
+            #[cfg(target_os = "linux")]
+            state_stamp,
+        }
+    }
+
+    fn linked(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.link.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Reschedules after a state change. In the linked window process the
+    /// tray service does that; it is only told to reload the state now.
+    fn reschedule(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(link) = &self.link {
+            link.notify_state();
+            self.state_stamp = store::state_stamp();
+            return;
+        }
+        self.scheduler.reschedule_all(&mut self.state);
+    }
+
+    /// Handles requests from the tray service (Wayland window process only).
+    fn handle_link_events(&mut self, ctx: &Context) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
+        #[cfg(target_os = "linux")]
+        if let Some(link) = &self.link {
+            let mut events = Vec::new();
+            while let Some(ev) = link.poll() {
+                events.push(ev);
+            }
+            for ev in events {
+                match ev {
+                    crate::service::UiEvent::Show => self.show_main_window(ctx),
+                    crate::service::UiEvent::State => {
+                        self.state = store::read_state();
+                        self.state_stamp = store::state_stamp();
+                        ctx.request_repaint();
+                    }
+                    crate::service::UiEvent::Quit => {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+            }
         }
     }
 
@@ -220,7 +303,7 @@ impl ReminderApp {
     /// with the current autostart settings.
     fn apply_settings_patch(&mut self, patch: SettingsPatch) {
         self.state = store::set_settings(&patch);
-        self.scheduler.reschedule_all(&mut self.state);
+        self.reschedule();
         let s = &self.state.settings;
         let _ = autostart::set_autostart_enabled(s.run_on_startup, s.start_minimized);
     }
@@ -306,6 +389,14 @@ impl ReminderApp {
 
     /// Takes the window off the screen while the app stays in the tray.
     fn hide_main_window(&mut self, ctx: &Context) {
+        if self.linked() {
+            // Wayland keeps every window in the dock/task switcher. Close the
+            // window (which ends this process) while the tray service keeps
+            // running; a new window is opened from the tray when needed.
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if popup::is_wayland() {
             // A Wayland window cannot be hidden, and the app cannot bring a
             // minimized one back (winit), so the window is only minimized and
@@ -486,12 +577,12 @@ impl ReminderApp {
                     if let Some(mut r) = self.state.reminders.iter().find(|r| r.id == id).cloned() {
                         r.enabled = !r.enabled;
                         self.state = store::upsert_reminder(&r);
-                        self.scheduler.reschedule_all(&mut self.state);
+                        self.reschedule();
                     }
                 }
                 Action::DeleteReminder(id) => {
                     self.state = store::delete_reminder(&id);
-                    self.scheduler.reschedule_all(&mut self.state);
+                    self.reschedule();
                     if self.editing.as_ref().map(|r| r.id == id).unwrap_or(false) {
                         self.editing = None;
                     }
@@ -510,6 +601,13 @@ impl ReminderApp {
                     self.run_update_check_flow();
                 }
                 Action::PreviewPopup(config) => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(link) = &self.link {
+                        if let Err(err) = link.send_preview(&config) {
+                            eprintln!("Reminder: cannot send the preview to the tray service: {err}");
+                        }
+                        continue;
+                    }
                     self.popup_lock().preview(config, now_ms());
                 }
                 Action::SaveReminder => {
@@ -525,7 +623,7 @@ impl ReminderApp {
                         config: input.config,
                     };
                     self.state = store::upsert_reminder(&reminder);
-                    self.scheduler.reschedule_all(&mut self.state);
+                    self.reschedule();
                     self.editing = None;
                     self.tab = Tab::List;
                     self.form = EditorForm::new();
@@ -559,7 +657,7 @@ impl ReminderApp {
                     self.reset_confirm = false;
                     let autostart_was_on = self.state.settings.run_on_startup;
                     self.state = store::reset_all();
-                    self.scheduler.reschedule_all(&mut self.state);
+                    self.reschedule();
                     self.cache_message = "Đã đặt lại tất cả về mặc định.".to_string();
                     if autostart_was_on {
                         let _ = autostart::set_autostart_enabled(false, false);
@@ -593,6 +691,10 @@ impl ReminderApp {
                 Action::CloseQuit => {
                     self.close_dialog = false;
                     self.quitting = true;
+                    #[cfg(target_os = "linux")]
+                    if let Some(link) = &self.link {
+                        link.quit();
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -634,11 +736,26 @@ impl eframe::App for ReminderApp {
     fn logic(&mut self, ctx: &Context, _frame: &mut Frame) {
         self.startup_tasks(ctx);
         self.handle_tray_events(ctx);
+        self.handle_link_events(ctx);
         self.poll_update_channels(ctx);
 
+        #[cfg(target_os = "linux")]
+        if self.linked() {
+            let stamp = store::state_stamp();
+            if stamp != self.state_stamp {
+                self.state_stamp = stamp;
+                self.state = store::read_state();
+            }
+        }
+
         // Scheduler tick (also runs while the main window is hidden in the tray).
+        // The linked window process leaves scheduling to the tray service.
         let now = now_ms();
-        let due = self.scheduler.tick(&mut self.state, now);
+        let due = if self.linked() {
+            Vec::new()
+        } else {
+            self.scheduler.tick(&mut self.state, now)
+        };
         for r in due {
             self.popup_lock().show(r, now);
         }
@@ -694,9 +811,10 @@ impl eframe::App for ReminderApp {
             next_wake = next_wake.min(deadline);
         }
         let delay = if helper_shows {
-            // The popup's own deadline is over and only the helper's exit is
-            // awaited: look for it no faster than the popup is painted.
-            (next_wake - now).max(popup::HELPER_POLL_MS)
+            // Poll for a helper that exited (Esc or ✕ on any monitor, or its
+            // display time) at least every HELPER_POLL_MS, so the other
+            // helpers are stopped and a queued popup starts promptly.
+            (next_wake - now).clamp(25, popup::HELPER_POLL_MS)
         } else {
             (next_wake - now).max(10)
         } as u64;

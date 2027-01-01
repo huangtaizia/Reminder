@@ -63,16 +63,17 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
     // The job file is only needed until here.
     let _ = std::fs::remove_file(job_path);
 
+    let monitor = job.monitor;
+    let card = job.card;
     eprintln!(
-        "Reminder: popup helper started on monitor index {} (pid {})",
-        job.monitor,
+        "Reminder: popup helper started on monitor index {monitor} (card: {card}, pid {})",
         std::process::id()
     );
     // The compositor chooses the output of a plain fullscreen window by
     // itself (where the pointer or the focused window is), so the window is
     // shown on the monitor the main process picked instead.
     let viewport = popup::popup_viewport_builder(1.0, Some(crate::app::load_window_icon()))
-        .with_monitor(job.monitor);
+        .with_monitor(monitor);
     let options = crate::native_options(viewport);
     eframe::run_native(
         "Reminder",
@@ -86,6 +87,9 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 // window's timer for the same popup.
                 popup: Arc::new(Mutex::new(job.into_popup_state(now_ms()))),
                 icons: Arc::new(IconSet::new(&cc.egui_ctx)),
+                card,
+                surface: wayland_shortcuts::surface_handles(cc),
+                shortcuts: None,
             };
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -96,6 +100,16 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
 struct PopupWorker {
     popup: SharedPopup,
     icons: Arc<IconSet>,
+    /// True for the helper that draws the card on the primary monitor; false
+    /// for the ones that only dim another monitor.
+    card: bool,
+    /// Wayland display/surface pointers of this helper's window, taken when
+    /// the shortcut inhibitor is first requested.
+    surface: Option<(usize, usize)>,
+    /// Keyboard-shortcuts inhibitor for this helper's surface, created once
+    /// the window has keyboard focus; kept alive for as long as the window is
+    /// shown.
+    shortcuts: Option<wayland_shortcuts::ShortcutGuard>,
 }
 
 impl eframe::App for PopupWorker {
@@ -122,7 +136,28 @@ impl eframe::App for PopupWorker {
             // full however long the window took to appear.
             popup.mark_shown(now_ms());
         }
-        let close = popup::draw_popup(&ctx, ui, &mut popup, &self.icons);
+        // The compositor gives keyboard focus to the helper on its monitor;
+        // from then until the window closes, keep it from taking the user
+        // away with Alt+Tab and the other compositor shortcuts. Requested
+        // here and not at window creation so the window is already mapped
+        // and focused (GNOME only asks its permission for the focused window,
+        // and remembers the answer for the app).
+        if self.shortcuts.is_none() && ctx.input(|i| i.focused) {
+            if let Some((display, surface)) = self.surface.take() {
+                // SAFETY: the pointers came from the CreationContext of this
+                // window and the window is alive as long as this app runs.
+                self.shortcuts = unsafe {
+                    wayland_shortcuts::hold_shortcuts(
+                        display as *mut std::ffi::c_void,
+                        surface as *mut std::ffi::c_void,
+                    )
+                };
+            }
+        }
+        if let Some(shortcuts) = self.shortcuts.as_mut() {
+            shortcuts.poll();
+        }
+        let close = popup::draw_popup(&ctx, ui, &mut popup, &self.icons, self.card);
         if close {
             popup.dismiss(now_ms());
         }
@@ -134,7 +169,13 @@ impl eframe::App for PopupWorker {
             let now = now_ms();
             let elapsed = (now - active.start_at_ms).max(0);
             let remain = (active.display_ms - active.elapsed_ms(now)).max(0);
-            popup::request_popup_repaint(&ctx, elapsed, remain);
+            if self.card {
+                popup::request_popup_repaint(&ctx, elapsed, remain);
+            } else {
+                // A dimmed monitor only has the fade-in and the end of the
+                // display time, so it does not need the card's frame rate.
+                popup::request_dim_repaint(&ctx, elapsed, remain);
+            }
         } else {
             close_window(&ctx);
         }
@@ -151,39 +192,57 @@ fn close_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 }
 
-/// A helper process showing one popup.
+/// A helper process showing one popup (or dimming one monitor for it).
 struct Worker {
     child: Child,
     reminder_id: String,
     job_path: PathBuf,
+    /// True for the primary monitor's helper (draws the card and takes focus).
+    card: bool,
 }
 
-type SpawnWorker = Box<dyn FnMut(&ActivePopup, i64, usize) -> io::Result<Worker>>;
+type SpawnWorker = Box<dyn FnMut(&ActivePopup, i64, usize, bool) -> io::Result<Worker>>;
 
-/// The monitor the helper shows the popup on: known only once the probe
-/// for it (see `primary_monitor_index`) has answered, and probed again
-/// meanwhile.
+/// The monitors a popup has to cover: how many outputs the compositor has,
+/// and the primary one's index among them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayLayout {
+    primary: usize,
+    outputs: usize,
+}
+
+impl Default for DisplayLayout {
+    fn default() -> Self {
+        Self {
+            primary: 0,
+            outputs: 1,
+        }
+    }
+}
+
+/// The monitor layout the helpers are started for: known only once the probe
+/// for it (see `display_layout`) has answered, and probed again meanwhile.
 #[derive(Default)]
 struct PrimaryMonitor {
-    index: Arc<Mutex<Option<usize>>>,
+    layout: Arc<Mutex<Option<DisplayLayout>>>,
     probing: Arc<AtomicBool>,
 }
 
 impl PrimaryMonitor {
-    /// The index to show a popup on: the primary monitor's when known, the
-    /// first output otherwise. Starts a probe in the background when none
-    /// is running, so that a changed monitor layout is picked up.
-    fn index(&self) -> usize {
+    /// The outputs to cover: the probed layout when known, a single primary
+    /// output otherwise. Starts a probe in the background when none is
+    /// running, so that a changed monitor layout is picked up.
+    fn layout(&self) -> DisplayLayout {
         if !self.probing.swap(true, Ordering::AcqRel) {
             let spawned = std::thread::Builder::new()
                 .name("display-probe".to_string())
                 .spawn({
-                    let index = Arc::clone(&self.index);
+                    let layout = Arc::clone(&self.layout);
                     let probing = Arc::clone(&self.probing);
                     move || {
-                        let found = primary_monitor_index();
-                        if let Ok(mut index) = index.lock() {
-                            *index = Some(found);
+                        let found = display_layout();
+                        if let Ok(mut slot) = layout.lock() {
+                            *slot = Some(found);
                         }
                         probing.store(false, Ordering::Release);
                     }
@@ -192,15 +251,20 @@ impl PrimaryMonitor {
                 self.probing.store(false, Ordering::Release);
             }
         }
-        self.index.lock().ok().and_then(|index| *index).unwrap_or(0)
+        self.layout
+            .lock()
+            .ok()
+            .and_then(|layout| *layout)
+            .unwrap_or_default()
     }
 }
 
-/// Keeps a helper running for the active popup.
+/// Keeps helpers running for the active popup: one fullscreen window on every
+/// output, the card on the primary monitor and a dim backdrop on the others.
 pub struct PopupHost {
-    worker: Option<Worker>,
-    /// Reminders for which starting the helper failed; they are not retried
-    /// on every tick (only the active one is remembered).
+    workers: Vec<Worker>,
+    /// Reminders for which starting the primary helper failed; they are not
+    /// retried on every tick (only the active one is remembered).
     failed: Vec<String>,
     spawn: SpawnWorker,
     monitor: PrimaryMonitor,
@@ -219,101 +283,147 @@ impl PopupHost {
 
     fn with_spawner(spawn: SpawnWorker) -> Self {
         let host = Self {
-            worker: None,
+            workers: Vec::new(),
             failed: Vec::new(),
             spawn,
             monitor: PrimaryMonitor::default(),
         };
         // The first popup should not have to wait for the probe.
-        host.monitor.index();
+        host.monitor.layout();
         host
     }
 
-    /// Call on every logic tick. Starts a helper for the active popup, stops
-    /// it when there is nothing left to show, and treats a helper that exited
-    /// as a dismissal of the popup it showed.
+    /// Call on every logic tick. Starts the helpers for the active popup,
+    /// stops them when there is nothing left to show, and treats a helper
+    /// that exited normally as a dismissal of the popup it showed.
     pub fn sync(&mut self, popup: &SharedPopup) {
         let mut popup = popup.lock().unwrap_or_else(|e| e.into_inner());
 
-        if let Some(worker) = &mut self.worker {
+        // A normal exit (Esc, ✕ or display time) closes the popup on every
+        // monitor; a failed primary helper closes it too, while a failed
+        // secondary helper only leaves that monitor uncovered. A helper from
+        // a popup that the main window already moved on from dismisses
+        // nothing.
+        let active_id = shown_id(&popup).map(str::to_string);
+        let mut dismiss = false;
+        let mut remaining = Vec::with_capacity(self.workers.len());
+        for mut worker in self.workers.drain(..) {
             match worker.child.try_wait() {
-                Ok(None) => {}
+                Ok(None) => remaining.push(worker),
                 Ok(Some(status)) => {
-                    let worker = self.worker.take().expect("worker is running");
                     if !status.success() {
                         eprintln!("Reminder: the popup helper exited with {status}");
                     }
-                    // The main window may already have moved on to the next
-                    // popup; that one is not dismissed by this helper.
-                    let now = now_ms();
-                    if shown_id(&popup) == Some(worker.reminder_id.as_str()) {
-                        popup.dismiss(now);
+                    let showing_active =
+                        active_id.as_deref() == Some(worker.reminder_id.as_str());
+                    if showing_active && (worker.card || status.success()) {
+                        dismiss = true;
+                    }
+                    if !worker.job_path.as_os_str().is_empty() {
+                        let _ = std::fs::remove_file(&worker.job_path);
                     }
                 }
                 Err(err) => {
-                    self.worker = None;
                     eprintln!("Reminder: the popup helper cannot be waited for: {err}");
+                    if active_id.as_deref() == Some(worker.reminder_id.as_str()) && worker.card {
+                        dismiss = true;
+                    }
                 }
             }
         }
+        self.workers = remaining;
+        if dismiss && active_id.as_deref() == shown_id(&popup) {
+            popup.dismiss(now_ms());
+            self.stop_workers();
+        }
 
-        let Some(active) = popup.active.as_ref() else {
+        let Some(active_id) = shown_id(&popup).map(str::to_string) else {
             self.failed.clear();
-            self.stop_worker();
+            self.stop_workers();
             return;
         };
-        if let Some(worker) = &self.worker {
-            if worker.reminder_id == active.reminder.id {
-                return;
-            }
-            // The active popup changed under the helper (a preview replaced
-            // it): this helper shows a popup that is gone.
-            self.stop_worker();
-        }
-        // A popup that is gone is never retried, so its failure is forgotten.
-        self.failed.retain(|id| id == &active.reminder.id);
-        if self.failed.contains(&active.reminder.id) {
+        if self.workers.iter().any(|w| w.reminder_id == active_id) {
             return;
         }
+        // The active popup changed under the helpers (a preview replaced
+        // it): those helpers show a popup that is gone.
+        self.stop_workers();
+        // A popup that is gone is never retried, so its failure is forgotten.
+        self.failed.retain(|id| id == &active_id);
+        if self.failed.contains(&active_id) {
+            return;
+        }
+        let Some(active) = popup.active.as_ref() else {
+            return;
+        };
         let now = now_ms();
-        let monitor = self.monitor.index();
-        if let Err(err) =
-            (self.spawn)(active, now, monitor).map(|worker| self.worker = Some(worker))
-        {
-            self.failed.push(active.reminder.id.clone());
-            eprintln!("Reminder: cannot show the popup: {err}");
+        let layout = self.monitor.layout();
+        let mut spawned = Vec::new();
+        let mut primary_failed = false;
+        // Secondary outputs first, so the primary helper's window is mapped
+        // (and focused) last.
+        let order = (0..layout.outputs)
+            .filter(|monitor| *monitor != layout.primary)
+            .chain(std::iter::once(layout.primary));
+        for monitor in order {
+            let card = monitor == layout.primary;
+            match (self.spawn)(active, now, monitor, card) {
+                Ok(worker) => spawned.push(worker),
+                Err(err) => {
+                    eprintln!("Reminder: cannot show the popup on monitor {monitor}: {err}");
+                    if card {
+                        primary_failed = true;
+                    }
+                }
+            }
+        }
+        if primary_failed {
+            // Without the primary helper there is no card, so dimming the
+            // other monitors alone would only darken the screen.
+            for worker in &mut spawned {
+                stop_child(worker);
+            }
+            self.failed.push(active_id);
+        } else {
+            self.workers = spawned;
         }
     }
 
     /// Whether a helper is running for the popup that is active. The
-    /// helper's own display time ends it (it starts when its window is on
-    /// screen, later than the main window's deadline for the popup), so the
-    /// main window only stops a helper that overstays (see `logic` in
+    /// helpers' own display time ends them (it starts when their windows are
+    /// on screen, later than the main window's deadline for the popup), so
+    /// the main window only stops helpers that overstay (see `logic` in
     /// `app.rs`).
     pub fn is_showing(&self, popup: &SharedPopup) -> bool {
         let popup = popup.lock().unwrap_or_else(|e| e.into_inner());
-        self.worker
-            .as_ref()
-            .is_some_and(|worker| shown_id(&popup) == Some(worker.reminder_id.as_str()))
+        self.workers
+            .iter()
+            .any(|worker| shown_id(&popup) == Some(worker.reminder_id.as_str()))
     }
 
-    /// Stops the helper, e.g. when the app quits.
+    /// Stops the helpers, e.g. when the app quits.
     pub fn stop(&mut self) {
-        self.stop_worker();
+        self.stop_workers();
     }
 
-    fn stop_worker(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            let _ = worker.child.kill();
-            let _ = worker.child.wait();
-            let _ = std::fs::remove_file(&worker.job_path);
+    fn stop_workers(&mut self) {
+        for mut worker in self.workers.drain(..) {
+            stop_child(&mut worker);
         }
     }
 }
 
 impl Drop for PopupHost {
     fn drop(&mut self) {
-        self.stop_worker();
+        self.stop_workers();
+    }
+}
+
+fn stop_child(worker: &mut Worker) {
+    let _ = worker.child.kill();
+    let _ = worker.child.wait();
+    if !worker.job_path.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(&worker.job_path);
     }
 }
 
@@ -321,11 +431,11 @@ fn shown_id(popup: &PopupState) -> Option<&str> {
     popup.active.as_ref().map(|a| a.reminder.id.as_str())
 }
 
-/// Starts the helper for the active popup.
-fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize) -> io::Result<Worker> {
+/// Starts the helper for the active popup on one output.
+fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> io::Result<Worker> {
     let exe = std::env::current_exe()?;
     let job_path = job_file_path();
-    let job = PopupJob::new(active, now, monitor);
+    let job = PopupJob::new(active, now, monitor, card);
     let encoded = serde_json::to_vec(&job).map_err(io::Error::other)?;
     std::fs::write(&job_path, encoded)?;
     let child = match Command::new(exe)
@@ -343,7 +453,7 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize) -> io::Result<Wo
         }
     };
     eprintln!(
-        "Reminder: popup helper {} started for {:?}",
+        "Reminder: popup helper {} started for {:?} (monitor {monitor}, card {card})",
         child.id(),
         active.reminder.id
     );
@@ -351,31 +461,39 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize) -> io::Result<Wo
         child,
         reminder_id: active.reminder.id.clone(),
         job_path,
+        card,
     })
 }
 
-/// Index of the primary monitor among the compositor's outputs, which is
-/// the order the compositor announces them in and winit lists the monitors
-/// in (`ViewportBuilder::with_monitor`). The Wayland protocol has no primary
-/// output; GNOME reports it on D-Bus (Mutter's DisplayConfig) as the
-/// connector of the logical monitor flagged primary, which is also the
-/// `wl_output` name of that monitor. Without that (another desktop, no
-/// session bus, no match) this is the first output.
-fn primary_monitor_index() -> usize {
-    let Some(connector) = primary_connector() else {
-        return 0;
-    };
-    let Some(names) = output_names() else {
-        return 0;
-    };
-    let index = names
-        .iter()
-        .position(|name| name == &connector)
+/// The outputs the popup has to cover and which one is primary. The Wayland
+/// protocol has no primary output; GNOME reports it on D-Bus (Mutter's
+/// DisplayConfig) as the connector of the logical monitor flagged primary,
+/// which is also the `wl_output` name of that monitor. Without that (another
+/// desktop, no session bus, no match) the first output is the primary one;
+/// without any output (a compositor without `wl_output` v4) there is just one.
+fn display_layout() -> DisplayLayout {
+    let names = output_names().unwrap_or_default();
+    let connector = primary_connector();
+    let layout = layout_from(&names, connector.as_deref());
+    if connector.is_some() || !names.is_empty() {
+        eprintln!(
+            "Reminder: primary monitor connector {connector:?}, outputs {names:?} -> {} output(s), primary {}",
+            layout.outputs, layout.primary
+        );
+    }
+    layout
+}
+
+/// The layout given the announced output names (in the order the compositor
+/// announces them, which winit lists the monitors in) and the primary
+/// connector when known.
+fn layout_from(names: &[String], connector: Option<&str>) -> DisplayLayout {
+    let outputs = names.len().max(1);
+    let primary = connector
+        .and_then(|connector| names.iter().position(|name| name == connector))
+        .filter(|index| *index < outputs)
         .unwrap_or(0);
-    eprintln!(
-        "Reminder: primary monitor connector {connector:?}, outputs {names:?} -> index {index}"
-    );
-    index
+    DisplayLayout { primary, outputs }
 }
 
 /// Connector of the monitor Mutter's DisplayConfig reports as primary
@@ -527,6 +645,285 @@ fn job_file_path() -> PathBuf {
     ))
 }
 
+// ── Wayland: keep the keyboard focus from leaving the popup ───────────────
+
+/// Keeps Alt+Tab and the compositor's other keyboard shortcuts from taking
+/// the user away from the popup on Wayland. winit does not expose
+/// `zwp_keyboard_shortcuts_inhibit_v1`, so the helper binds it on winit's own
+/// Wayland display and surface (through raw-window-handle): a
+/// `zwp_keyboard_shortcuts_inhibitor_v1` makes the compositor ignore its own
+/// shortcuts while the surface has keyboard focus. The inhibitor is requested
+/// on every helper (the card and the dimmed monitors alike), so whichever one
+/// the compositor focuses stops the shortcuts.
+/// Without the protocol (a compositor that does not implement it) the popup
+/// still shows, only Alt+Tab stays with the compositor. GNOME asks the user
+/// once per application whether it may inhibit shortcuts and remembers the
+/// answer.
+mod wayland_shortcuts {
+    use raw_window_handle::{
+        HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
+    };
+    use wayland_client::backend::{Backend, ObjectId};
+    use wayland_client::protocol::wl_registry::{self, WlRegistry};
+    use wayland_client::protocol::wl_seat::{self, WlSeat};
+    use wayland_client::protocol::wl_surface::WlSurface;
+    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+    use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::{
+        self, ZwpKeyboardShortcutsInhibitManagerV1,
+    };
+    use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{
+        self, ZwpKeyboardShortcutsInhibitorV1,
+    };
+
+    /// Globals seen on a connection of our own (only their names are needed).
+    #[derive(Default)]
+    struct Globals {
+        manager: Option<(u32, u32)>,
+        seats: Vec<(u32, u32)>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for Globals {
+        fn event(
+            state: &mut Self,
+            _: &WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface == ZwpKeyboardShortcutsInhibitManagerV1::interface().name {
+                    if state.manager.is_none() {
+                        state.manager = Some((name, version.min(1)));
+                    }
+                } else if interface == WlSeat::interface().name {
+                    state.seats.push((name, version.min(1)));
+                }
+            }
+        }
+    }
+
+    /// The objects created on winit's connection. Events are only drained
+    /// with `dispatch_pending` (see `ShortcutGuard::poll`), never by reading
+    /// the socket, so winit's own events stay untouched.
+    #[derive(Default)]
+    struct Bound {
+        active: Vec<ObjectId>,
+        inhibitors: usize,
+        reported: Option<usize>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for Bound {
+        fn event(
+            _: &mut Self,
+            _: &WlRegistry,
+            _: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<WlSeat, ()> for Bound {
+        fn event(
+            _: &mut Self,
+            _: &WlSeat,
+            _: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for Bound {
+        fn event(
+            _: &mut Self,
+            _: &ZwpKeyboardShortcutsInhibitManagerV1,
+            _: zwp_keyboard_shortcuts_inhibit_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for Bound {
+        fn event(
+            state: &mut Self,
+            inhibitor: &ZwpKeyboardShortcutsInhibitorV1,
+            event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let id = inhibitor.id();
+            match event {
+                zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => {
+                    if !state.active.contains(&id) {
+                        state.active.push(id);
+                    }
+                }
+                zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => {
+                    state.active.retain(|a| *a != id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Holds the Wayland objects of the inhibitor alive for as long as the
+    /// helper's window is shown. The connection shares winit's `wl_display`
+    /// and never disconnects it (it is a foreign display).
+    pub struct ShortcutGuard {
+        #[allow(dead_code)]
+        conn: Connection,
+        queue: EventQueue<Bound>,
+        state: Bound,
+        #[allow(dead_code)]
+        registry: WlRegistry,
+        #[allow(dead_code)]
+        surface: WlSurface,
+        #[allow(dead_code)]
+        manager: ZwpKeyboardShortcutsInhibitManagerV1,
+        #[allow(dead_code)]
+        seats: Vec<WlSeat>,
+        #[allow(dead_code)]
+        inhibitors: Vec<ZwpKeyboardShortcutsInhibitorV1>,
+    }
+
+    impl ShortcutGuard {
+        /// Dispatches the inhibitor's already-received events (without
+        /// reading the socket) and logs when the compositor activates or
+        /// deactivates the inhibitor; e.g. GNOME denies it when the user
+        /// refuses the permission dialog.
+        pub fn poll(&mut self) {
+            let _ = self.queue.dispatch_pending(&mut self.state);
+            let active = self.state.active.len();
+            if self.state.reported != Some(active) {
+                self.state.reported = Some(active);
+                eprintln!(
+                    "Reminder: popup helper {}: keyboard shortcuts inhibitor active on {} of {} seat(s)",
+                    std::process::id(),
+                    active,
+                    self.state.inhibitors
+                );
+            }
+        }
+    }
+
+    /// The Wayland display and surface pointers of the helper's window, to
+    /// pass to `hold_shortcuts` (see there). `None` when the window is not on
+    /// Wayland.
+    pub fn surface_handles(cc: &eframe::CreationContext<'_>) -> Option<(usize, usize)> {
+        let display_ptr = match cc.display_handle().ok()?.as_raw() {
+            RawDisplayHandle::Wayland(handle) => handle.display.as_ptr(),
+            _ => return None,
+        };
+        let surface_ptr = match cc.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Wayland(handle) => handle.surface.as_ptr(),
+            _ => return None,
+        };
+        Some((display_ptr as usize, surface_ptr as usize))
+    }
+
+    /// Asks the compositor to ignore its keyboard shortcuts while the
+    /// helper's surface has keyboard focus. Called once the window has
+    /// focus: the inhibitor only takes effect on the focused surface, and
+    /// GNOME asks the user only when a focused window requests it. Returns
+    /// `None` when the compositor lacks the protocol.
+    ///
+    /// Nothing is read from winit's Wayland display here: a roundtrip on it
+    /// from inside the event loop would read and swallow winit's pending
+    /// events (a key pressed meanwhile could be lost). The global names come
+    /// from a connection of our own and the requests are only flushed.
+    ///
+    /// # Safety
+    /// `display_ptr` and `surface_ptr` must be the live Wayland display and
+    /// `wl_surface` of the helper's window (from `surface_handles`).
+    pub unsafe fn hold_shortcuts(
+        display_ptr: *mut std::ffi::c_void,
+        surface_ptr: *mut std::ffi::c_void,
+    ) -> Option<ShortcutGuard> {
+        // Global names are per display, so a connection of our own lists the
+        // same ones winit's display has (without touching winit's queue).
+        let probe = Connection::connect_to_env().ok()?;
+        let mut probe_queue = probe.new_event_queue::<Globals>();
+        let probe_qh = probe_queue.handle();
+        let _probe_registry = probe.display().get_registry(&probe_qh, ());
+        let mut globals = Globals::default();
+        if let Err(err) = probe_queue.roundtrip(&mut globals) {
+            eprintln!("Reminder: popup helper: Wayland global probe failed: {err}");
+            return None;
+        }
+        let Some((manager_name, manager_version)) = globals.manager else {
+            eprintln!(
+                "Reminder: popup helper {}: compositor has no keyboard-shortcuts-inhibit; Alt+Tab stays with the compositor",
+                std::process::id()
+            );
+            return None;
+        };
+
+        // SAFETY: the caller guarantees both pointers are winit's live
+        // Wayland connection and window, which outlive this helper's app.
+        let backend = Backend::from_foreign_display(display_ptr.cast());
+        let conn = Connection::from_backend(backend);
+        // SAFETY: same as above: the `wl_surface` proxy is winit's and stays
+        // alive while the window exists.
+        let surface_id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), surface_ptr.cast()) }.ok()?;
+        let surface = WlSurface::from_id(&conn, surface_id).ok()?;
+
+        let queue = conn.new_event_queue::<Bound>();
+        let qh = queue.handle();
+        let registry = conn.display().get_registry(&qh, ());
+        let manager =
+            registry.bind::<ZwpKeyboardShortcutsInhibitManagerV1, _, _>(
+                manager_name,
+                manager_version,
+                &qh,
+                (),
+            );
+        let mut seats = Vec::with_capacity(globals.seats.len());
+        let mut inhibitors = Vec::with_capacity(globals.seats.len());
+        for &(name, version) in &globals.seats {
+            let seat = registry.bind::<WlSeat, _, _>(name, version, &qh, ());
+            // Wire order of the request is (new id, surface, seat).
+            inhibitors.push(manager.inhibit_shortcuts(&surface, &seat, &qh, ()));
+            seats.push(seat);
+        }
+        if let Err(err) = conn.flush() {
+            eprintln!("Reminder: popup helper: cannot flush shortcuts inhibitor: {err}");
+            return None;
+        }
+        eprintln!(
+            "Reminder: popup helper {}: keyboard shortcuts inhibitor requested on {} seat(s)",
+            std::process::id(),
+            inhibitors.len()
+        );
+        Some(ShortcutGuard {
+            conn,
+            queue,
+            state: Bound {
+                active: Vec::new(),
+                inhibitors: inhibitors.len(),
+                reported: None,
+            },
+            registry,
+            surface,
+            manager,
+            seats,
+            inhibitors,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,10 +956,17 @@ mod tests {
         Failing,
     }
 
+    /// Pins the probed layout so the test does not depend on the machine
+    /// (and keeps the background probe from overwriting it).
+    fn set_layout(host: &mut PopupHost, layout: DisplayLayout) {
+        *host.monitor.layout.lock().unwrap() = Some(layout);
+        host.monitor.probing.store(true, Ordering::Release);
+    }
+
     fn host(kind: Helper) -> (PopupHost, Arc<Mutex<Vec<String>>>) {
         let started = Arc::new(Mutex::new(Vec::new()));
         let started_in_spawn = Arc::clone(&started);
-        let host = PopupHost::with_spawner(Box::new(move |active, _, _| {
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _, card| {
             started_in_spawn
                 .lock()
                 .unwrap()
@@ -576,15 +980,17 @@ mod tests {
                 child: command.spawn()?,
                 reminder_id: active.reminder.id.clone(),
                 job_path: PathBuf::new(),
+                card,
             })
         }));
+        set_layout(&mut host, DisplayLayout::default());
         (host, started)
     }
 
     fn running(host: &mut PopupHost) -> bool {
-        host.worker
-            .as_mut()
-            .is_some_and(|w| matches!(w.child.try_wait(), Ok(None)))
+        host.workers
+            .iter_mut()
+            .any(|w| matches!(w.child.try_wait(), Ok(None)))
     }
 
     #[test]
@@ -645,15 +1051,15 @@ mod tests {
         popup.lock().unwrap().show(reminder("first"), 1_000);
         popup.lock().unwrap().show(reminder("second"), 2_000);
         host.sync(&popup);
-        let mut worker = host.worker.take().unwrap();
+        let mut worker = host.workers.pop().unwrap();
         let _ = worker.child.kill();
         let _ = worker.child.wait();
-        host.worker = Some(worker);
+        host.workers.push(worker);
         assert_eq!(*started.lock().unwrap(), ["first"]);
 
         host.sync(&popup);
         assert_eq!(shown_id(&popup.lock().unwrap()), Some("second"));
-        assert!(host.worker.is_some());
+        assert!(!host.workers.is_empty());
         assert_eq!(*started.lock().unwrap(), ["first", "second"]);
     }
 
@@ -662,7 +1068,7 @@ mod tests {
         // The first helper exits by itself (late), the following ones stay up.
         let started = Arc::new(Mutex::new(0));
         let started_in_spawn = Arc::clone(&started);
-        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _| {
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _, card| {
             let first = {
                 let mut count = started_in_spawn.lock().unwrap();
                 let first = *count == 0;
@@ -675,23 +1081,25 @@ mod tests {
                 child: command.spawn()?,
                 reminder_id: active.reminder.id.clone(),
                 job_path: PathBuf::new(),
+                card,
             })
         }));
+        set_layout(&mut host, DisplayLayout::default());
         let popup = SharedPopup::default();
         popup.lock().unwrap().show(reminder("first"), 1_000);
         popup.lock().unwrap().show(reminder("second"), 2_000);
         host.sync(&popup);
         // Make sure the first helper has exited.
-        let mut worker = host.worker.take().unwrap();
+        let mut worker = host.workers.pop().unwrap();
         let _ = worker.child.kill();
         let _ = worker.child.wait();
-        host.worker = Some(worker);
+        host.workers.push(worker);
 
         // The main window's timer ends the first popup: the next one gets a
         // helper of its own, and the exit of the old one dismisses nothing.
         popup.lock().unwrap().tick(61_000);
         host.sync(&popup);
-        assert_eq!(host.worker.as_ref().unwrap().reminder_id, "second");
+        assert_eq!(host.workers.first().unwrap().reminder_id, "second");
         assert!(running(&mut host));
         assert_eq!(shown_id(&popup.lock().unwrap()), Some("second"));
 
@@ -717,7 +1125,7 @@ mod tests {
         // "first" cannot start its helper, every other popup can.
         let started = Arc::new(Mutex::new(Vec::new()));
         let started_in_spawn = Arc::clone(&started);
-        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _| {
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _, card| {
             started_in_spawn
                 .lock()
                 .unwrap()
@@ -731,8 +1139,10 @@ mod tests {
                 child: command.spawn()?,
                 reminder_id: active.reminder.id.clone(),
                 job_path: PathBuf::new(),
+                card,
             })
         }));
+        set_layout(&mut host, DisplayLayout::default());
         let popup = SharedPopup::default();
         popup.lock().unwrap().show(reminder("first"), 1_000);
         popup.lock().unwrap().show(reminder("second"), 2_000);
@@ -777,7 +1187,7 @@ mod tests {
         host.sync(&popup);
         assert!(running(&mut host));
         host.stop();
-        assert!(host.worker.is_none());
+        assert!(host.workers.is_empty());
         // The popup itself is left to the main window.
         assert_eq!(shown_id(&popup.lock().unwrap()), Some("first"));
     }
@@ -788,18 +1198,20 @@ mod tests {
         popup.show(reminder("first"), 1_000);
         let active = popup.active.clone().unwrap();
 
-        let job = PopupJob::new(&active, 1_000, 2);
+        let job = PopupJob::new(&active, 1_000, 2, false);
         assert_eq!(job.display_ms, 60_000);
         assert_eq!(job.config.message, "popup first");
         assert_eq!(job.monitor, 2);
+        assert!(!job.card);
 
-        let job = PopupJob::new(&active, 31_000, 0);
+        let job = PopupJob::new(&active, 31_000, 0, true);
         assert_eq!(job.display_ms, 30_000);
+        assert!(job.card);
         // Once the popup window was on screen the remaining time counts
         // from that moment, not from the reminder firing.
         let mut shown = active.clone();
         shown.shown_at_ms = Some(30_000);
-        assert_eq!(PopupJob::new(&shown, 31_000, 0).display_ms, 59_000);
+        assert_eq!(PopupJob::new(&shown, 31_000, 0, true).display_ms, 59_000);
         let state = job.into_popup_state(40_000);
         assert_eq!(state.active.as_ref().unwrap().display_ms, 30_000);
         assert_eq!(state.active.as_ref().unwrap().start_at_ms, 40_000);
@@ -810,11 +1222,187 @@ mod tests {
         // Not the main window's reminder: the helper never touches the app data.
         assert_ne!(state.active.as_ref().unwrap().reminder.id, "first");
 
-        // A job file written before the monitor was added still loads.
+        // A job file written before the monitor (or the card flag) was added
+        // still loads: the helper draws the card on the first output.
         let old = r##"{"config":{"icon":"bolt","color":"#fff","message":"old","displayMs":60000},"display_ms":1000}"##;
         let job: PopupJob = serde_json::from_str(old).expect("old job");
         assert_eq!(job.display_ms, 1_000);
         assert_eq!(job.monitor, 0);
+        assert!(job.card);
+    }
+
+    #[test]
+    fn the_layout_counts_every_output_and_finds_the_primary_one() {
+        let names: Vec<String> = ["HDMI-1", "DP-1", "DP-2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            layout_from(&names, Some("DP-2")),
+            DisplayLayout { primary: 2, outputs: 3 }
+        );
+        // No primary reported, or a connector that is not among the outputs:
+        // the first output.
+        assert_eq!(
+            layout_from(&names, None),
+            DisplayLayout { primary: 0, outputs: 3 }
+        );
+        assert_eq!(
+            layout_from(&names, Some("eDP-1")),
+            DisplayLayout { primary: 0, outputs: 3 }
+        );
+        // A compositor without output names still has one output.
+        assert_eq!(
+            layout_from(&[], None),
+            DisplayLayout { primary: 0, outputs: 1 }
+        );
+    }
+
+    #[test]
+    fn a_popup_covers_every_output_with_the_card_on_the_primary() {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let started_in_spawn = Arc::clone(&started);
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, monitor, card| {
+            started_in_spawn.lock().unwrap().push((monitor, card));
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            Ok(Worker {
+                child: command.spawn()?,
+                reminder_id: active.reminder.id.clone(),
+                job_path: PathBuf::new(),
+                card,
+            })
+        }));
+        set_layout(&mut host, DisplayLayout { primary: 1, outputs: 3 });
+        let popup = SharedPopup::default();
+        popup.lock().unwrap().show(reminder("first"), 1_000);
+        host.sync(&popup);
+
+        // Secondary outputs first, the primary (card) helper last so that its
+        // window is mapped and focused last.
+        assert_eq!(
+            *started.lock().unwrap(),
+            [(0, false), (2, false), (1, true)]
+        );
+        assert_eq!(host.workers.len(), 3);
+        assert_eq!(
+            host.workers
+                .iter()
+                .filter(|w| w.card && w.reminder_id == "first")
+                .count(),
+            1
+        );
+        assert!(host.is_showing(&popup));
+        host.stop();
+        assert!(host.workers.is_empty());
+    }
+
+    #[test]
+    fn a_dismissal_on_a_secondary_monitor_closes_the_whole_popup() {
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _, card| {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            Ok(Worker {
+                child: command.spawn()?,
+                reminder_id: active.reminder.id.clone(),
+                job_path: PathBuf::new(),
+                card,
+            })
+        }));
+        set_layout(&mut host, DisplayLayout { primary: 1, outputs: 2 });
+        let popup = SharedPopup::default();
+        popup.lock().unwrap().show(reminder("first"), 1_000);
+        host.sync(&popup);
+        assert_eq!(host.workers.len(), 2);
+
+        // The secondary helper exits normally (Esc pressed on that monitor):
+        // the popup is dismissed and the primary helper is stopped.
+        let index = host
+            .workers
+            .iter()
+            .position(|w| !w.card)
+            .expect("secondary helper");
+        let mut worker = host.workers.remove(index);
+        let _ = worker.child.kill();
+        let _ = worker.child.wait();
+        worker.child = Command::new("sleep").arg("0").spawn().unwrap();
+        let _ = worker.child.wait();
+        host.workers.push(worker);
+        host.sync(&popup);
+        assert!(!popup.lock().unwrap().is_active());
+        assert!(host.workers.is_empty());
+    }
+
+    #[test]
+    fn a_crashed_secondary_helper_leaves_the_primary_popup_showing() {
+        let started = Arc::new(Mutex::new(0));
+        let started_in_spawn = Arc::clone(&started);
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, _, card| {
+            *started_in_spawn.lock().unwrap() += 1;
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            Ok(Worker {
+                child: command.spawn()?,
+                reminder_id: active.reminder.id.clone(),
+                job_path: PathBuf::new(),
+                card,
+            })
+        }));
+        set_layout(&mut host, DisplayLayout { primary: 0, outputs: 2 });
+        let popup = SharedPopup::default();
+        popup.lock().unwrap().show(reminder("first"), 1_000);
+        host.sync(&popup);
+        assert_eq!(*started.lock().unwrap(), 2);
+
+        let index = host
+            .workers
+            .iter()
+            .position(|w| !w.card)
+            .expect("secondary helper");
+        let mut worker = host.workers.remove(index);
+        let _ = worker.child.kill();
+        let _ = worker.child.wait();
+        worker.child = Command::new("false").spawn().unwrap();
+        let _ = worker.child.wait();
+        host.workers.push(worker);
+        host.sync(&popup);
+
+        // The primary helper still shows the popup; the dead secondary one is
+        // not respawned.
+        assert_eq!(shown_id(&popup.lock().unwrap()), Some("first"));
+        assert_eq!(*started.lock().unwrap(), 2);
+        assert_eq!(host.workers.len(), 1);
+        assert!(host.workers[0].card);
+        host.stop();
+    }
+
+    #[test]
+    fn a_primary_helper_that_cannot_start_kills_the_secondary_ones() {
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let started_in_spawn = Arc::clone(&started);
+        let mut host = PopupHost::with_spawner(Box::new(move |active, _, monitor, card| {
+            started_in_spawn.lock().unwrap().push((monitor, card));
+            if card {
+                return Err(io::Error::other("cannot start"));
+            }
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            Ok(Worker {
+                child: command.spawn()?,
+                reminder_id: active.reminder.id.clone(),
+                job_path: PathBuf::new(),
+                card,
+            })
+        }));
+        set_layout(&mut host, DisplayLayout { primary: 0, outputs: 2 });
+        let popup = SharedPopup::default();
+        popup.lock().unwrap().show(reminder("first"), 1_000);
+        host.sync(&popup);
+
+        assert_eq!(*started.lock().unwrap(), [(1, false), (0, true)]);
+        assert!(host.workers.is_empty());
+        assert_eq!(host.failed, ["first"]);
+        assert_eq!(shown_id(&popup.lock().unwrap()), Some("first"));
     }
 
     #[test]
