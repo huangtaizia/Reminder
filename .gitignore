@@ -1,6 +1,10 @@
 # Build output
 /rust/target/
 
+# Release files built by scripts/build-release.ps1 (they go to the
+# GitHub release, not to git)
+/release/
+
 # Operating system files
 .DS_Store
 Thumbs.db
