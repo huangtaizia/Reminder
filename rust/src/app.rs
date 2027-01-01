@@ -121,16 +121,14 @@ enum TrayEvent {
 
 
 fn load_window_icon_impl() -> Arc<egui::IconData> {
-    let bytes: &[u8] = include_bytes!("../assets/icon.png");
-    if let Ok(img) = image::load_from_memory(bytes) {
-        let resized = img.resize_exact(128, 128, image::imageops::FilterType::Lanczos3).to_rgba8();
-        return Arc::new(egui::IconData {
-            rgba: resized.into_raw(),
+    match crate::icons::logo_pixels(128, true) {
+        Some(rgba) => Arc::new(egui::IconData {
+            rgba,
             width: 128,
             height: 128,
-        });
+        }),
+        None => Arc::new(egui::IconData::default()),
     }
-    Arc::new(egui::IconData::default())
 }
 
 pub fn load_window_icon() -> Arc<egui::IconData> {
@@ -1084,7 +1082,7 @@ fn render_sidebar(
     let logo_top = name_top + (brand_h - 64.0) / 2.0;
     let logo_rect = Rect::from_min_size(Pos2::new(side.left() + 16.0, logo_top), Vec2::splat(64.0));
     p.image(
-        icons.logo.id(),
+        icons.logo(ctx).id(),
         logo_rect,
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,

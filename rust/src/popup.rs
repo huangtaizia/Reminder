@@ -37,13 +37,44 @@ mod overlay {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
         GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, GWL_EXSTYLE,
-        HWND_TOPMOST, IsIconic, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+        HWND_TOPMOST, IsIconic, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
         SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SetForegroundWindow, SetWindowPos, ShowWindow,
         WS_EX_TOPMOST,
     };
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
     static LAST_TOP_ASSERT: AtomicU32 = AtomicU32::new(0);
+    /// The popup window whose DWM transitions are switched off already.
+    static TRANSITIONS_OFF: AtomicU32 = AtomicU32::new(0);
+
+    /// `DWMWA_TRANSITIONS_FORCEDISABLED`: the window then appears without
+    /// the animation Windows plays for a window that shows up.
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+
+    /// The popup must be on screen at once, at its final place and size;
+    /// Windows' own animation for a window that appears moves the whole
+    /// overlay. Switched off for the window as soon as it is found (while
+    /// it is still hidden, before its first frame shows it).
+    unsafe fn disable_transitions(hwnd: HWND) {
+        let hwnd = hwnd as usize as u32;
+        if TRANSITIONS_OFF
+            .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let disabled: i32 = 1;
+        let result = DwmSetWindowAttribute(
+            hwnd as HWND,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disabled as *const i32 as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        if result < 0 {
+            crate::dlog!("Reminder: popup window: Windows would not switch its window animation off ({result:#x})");
+        }
+    }
 
     fn virtual_screen() -> Option<(i32, i32, i32, i32)> {
         let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
@@ -95,7 +126,9 @@ mod overlay {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != search.pid || IsWindowVisible(hwnd) == 0 {
+        // (A window that is still hidden counts too, so that its animation
+        // can be switched off before it shows.)
+        if pid != search.pid {
             return 1;
         }
         let mut class_buf = [0u16; 64];
@@ -129,6 +162,7 @@ mod overlay {
         }
         search.hwnd = Some(hwnd);
         search.rect = rect;
+        disable_transitions(hwnd);
         0
     }
 
@@ -1802,7 +1836,8 @@ pub(crate) fn draw_popup(
 
     let card_rect = Rect::from_center_size(card_center, Vec2::new(card_w, card_h));
 
-    // Dedicated layer so the whole card can scale + translate in.
+    // Dedicated layer so the whole card fades in as one (opacity only: it
+    // does not scale or move).
     let layer = LayerId::new(Order::Foreground, Id::unique("popup_card"));
     let mut p = cctx.layer_painter(layer);
     p.set_clip_rect(screen);

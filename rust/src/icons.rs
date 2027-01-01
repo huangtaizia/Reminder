@@ -1,5 +1,6 @@
 use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions};
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 const WATER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 16 20" fill="currentColor"><path d="M8 0L1 8C1 12.42 4.13 16 8 16C11.87 16 15 12.42 15 8L8 0ZM8 14.5C5 14.5 2.5 11.84 2.5 8.5L8 2.1L13.5 8.5C13.5 11.84 11 14.5 8 14.5Z"/><path d="M4.5 9.5C4.5 11.43 6.07 13 8 13V11.5C6.9 11.5 6 10.6 6 9.5H4.5Z"/></svg>"##;
 const RUN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 90 82" fill="currentColor"><path d="M42.918 50.129c-1.144 0-2.277-.497-3.054-1.454-1.367-1.685-1.108-4.159.577-5.526l22.419-18.18c1.685-1.364 4.159-1.108 5.526.577 1.366 1.686 1.108 4.159-.577 5.526L45.39 49.251c-.728.591-1.603.878-2.472.878z"/><path d="M71.946 43.083c-1.343 0-2.648-.69-3.381-1.924l-6.608-11.133c-1.108-1.865-.493-4.276 1.372-5.383 1.866-1.107 4.277-.492 5.383 1.373l4.664 7.857 10.793-5.967c1.9-1.05 4.289-.361 5.339 1.537 1.049 1.899.362 4.289-1.537 5.339l-14.128 7.81c-.605.333-1.257.491-1.897.491z"/><path d="M38.608 34.788c-1.203 0-2.391-.551-3.161-1.593-1.29-1.744-.922-4.204.822-5.494l11.837-8.758c1.092-.808 2.525-.995 3.787-.492l14.893 5.92c2.016.801 3.001 3.085 2.199 5.102-.801 2.017-3.086 3-5.101 2.2l-12.862-5.112-10.08 7.458c-.703.569-1.522.769-2.334.769z"/><circle cx="76.622" cy="19.962" r="6.782"/><path d="M20.115 74.459c-1.237 0-2.455-.582-3.219-1.673-1.246-1.776-.816-4.226.96-5.472l15.626-10.962 5.916-11.901c.966-1.943 3.325-2.733 5.266-1.77 1.943.966 2.735 3.324 1.77 5.266l-6.36 12.795c-.292.587-.726 1.091-1.262 1.467L22.368 73.746c-.687.482-1.474.713-2.253.713z"/><path d="M57.856 56.365c-.504 0-1.017-.098-1.511-.304l-14.943-6.235c-2.002-.835-2.948-3.136-2.112-5.138.836-2.002 3.137-2.946 5.138-2.112L59.37 48.81c2.003.835 2.948 3.136 2.113 5.138-.629 1.507-2.089 2.417-3.627 2.417z"/><path d="M50.014 76.82c-.467 0-.943-.083-1.405-.261-2.026-.777-3.039-3.049-2.262-5.075l7.842-20.456c.777-2.026 3.048-3.04 5.075-2.263s3.038 3.049 2.263 5.075l-7.843 20.456c-.629 1.564-2.119 2.524-3.67 2.524z"/><path d="M31.603 45.981H1.964C.879 45.981 0 45.102 0 44.017c0-1.085.879-1.964 1.964-1.964h29.639c1.085 0 1.964.879 1.964 1.964 0 1.085-.88 1.964-1.964 1.964z"/><path d="M27.581 35.524H9.204c-1.085 0-1.964-.879-1.964-1.964s.879-1.964 1.964-1.964h18.377c1.085 0 1.964.879 1.964 1.964s-.879 1.964-1.964 1.964z"/><path d="M25.168 56.438H9.204c-1.085 0-1.964-.879-1.964-1.964s.879-1.964 1.964-1.964h15.964c1.085 0 1.964.879 1.964 1.964s-.879 1.964-1.964 1.964z"/></svg>"##;
@@ -93,9 +94,62 @@ pub fn resolve_icon_id(icon_value: &str) -> Option<&'static str> {
     Some(mapped)
 }
 
+/// Size the brand logo is drawn at, in points.
+const LOGO_POINTS: f32 = 64.0;
+
 pub struct IconSet {
     textures: HashMap<&'static str, TextureHandle>,
-    pub logo: TextureHandle,
+    /// The brand logo and the size (in texture pixels) it was made at;
+    /// size 0 until it is first drawn.
+    logo: Mutex<(usize, TextureHandle)>,
+}
+
+fn empty_texture(ctx: &Context, name: &str) -> TextureHandle {
+    ctx.load_texture(
+        name,
+        ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]),
+        TextureOptions::LINEAR,
+    )
+}
+
+/// The brand logo (`assets/icon.png`) resampled to `pixels` × `pixels`:
+/// in one step from the original, on premultiplied floating-point colors.
+/// Resampled as plain bytes, the edge between the logo and its transparent
+/// margin takes a dark fringe from the color of the transparent pixels;
+/// drawn from a texture of another size, the GPU resamples the logo
+/// without anti-aliasing. Premultiplied unless `straight_alpha`.
+pub fn logo_pixels(pixels: u32, straight_alpha: bool) -> Option<Vec<u8>> {
+    let bytes: &[u8] = include_bytes!("../assets/icon.png");
+    let source = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = (source.width(), source.height());
+    let premultiplied = image::Rgba32FImage::from_fn(w, h, |x, y| {
+        let px = source.get_pixel(x, y).0;
+        let a = f32::from(px[3]) / 255.0;
+        image::Rgba([f32::from(px[0]) * a, f32::from(px[1]) * a, f32::from(px[2]) * a, a])
+    });
+    let resized = image::imageops::resize(
+        &premultiplied,
+        pixels,
+        pixels,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let byte = |c: f32| (c * 255.0).round().clamp(0.0, 255.0) as u8;
+    Some(resized.into_raw().chunks_exact(4).flat_map(|px| {
+        let a = (px[3] * 255.0).round().clamp(0.0, 255.0);
+        if straight_alpha && a > 0.0 {
+            [byte(px[0] * 255.0 / a), byte(px[1] * 255.0 / a), byte(px[2] * 255.0 / a), a as u8]
+        } else {
+            [byte(px[0]), byte(px[1]), byte(px[2]), a as u8]
+        }
+    }).collect())
+}
+
+/// The brand logo as a texture of exactly the `pixels` × `pixels` it is
+/// drawn at.
+fn logo_texture(ctx: &Context, pixels: usize) -> Option<TextureHandle> {
+    let rgba = logo_pixels(pixels as u32, false)?;
+    let image = ColorImage::from_rgba_premultiplied([pixels, pixels], &rgba);
+    Some(ctx.load_texture(format!("app-logo-{pixels}"), image, TextureOptions::LINEAR))
 }
 
 fn rasterize_svg(svg: &str, target: f32) -> Option<(usize, usize, Vec<u8>)> {
@@ -140,41 +194,25 @@ impl IconSet {
             textures.insert(*key, make_icon_texture(ctx, key, svg, 24.0));
         }
 
-        let logo_bytes: &[u8] = include_bytes!("../assets/icon.png");
-        let logo = match image::load_from_memory(logo_bytes) {
-            Ok(img) => {
-                let resized = img.resize_exact(160, 160, image::imageops::FilterType::Lanczos3).to_rgba8();
-                let mut rgba = resized.into_raw();
-                for y in 0..160usize {
-                    for x in 0..160usize {
-                        let cov = crate::theme::rounded_rect_coverage(
-                            x as f32 + 0.5,
-                            y as f32 + 0.5,
-                            160.0,
-                            160.0,
-                            [30.0; 4],
-                        );
-                        if cov < 1.0 {
-                            let i = (y * 160 + x) * 4;
-                            let a = rgba[i + 3] as f32 / 255.0 * cov;
-                            for c in 0..3 {
-                                rgba[i + c] = (rgba[i + c] as f32 / 255.0 * a * 255.0).round() as u8;
-                            }
-                            rgba[i + 3] = (a * 255.0).round() as u8;
-                        }
-                    }
-                }
-                let ci = ColorImage::from_rgba_premultiplied([160, 160], &rgba);
-                ctx.load_texture("app-logo", ci, TextureOptions::LINEAR)
-            }
-            Err(_) => ctx.load_texture(
-                "app-logo-empty",
-                ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]),
-                TextureOptions::LINEAR,
-            ),
-        };
+        Self {
+            textures,
+            logo: Mutex::new((0, empty_texture(ctx, "app-logo-empty"))),
+        }
+    }
 
-        Self { textures, logo }
+    /// The brand logo for the window's current zoom: a texture of exactly
+    /// the pixels the logo covers on screen, made again when the zoom
+    /// changes. (Drawn from a texture of another size, the GPU resamples
+    /// it without anti-aliasing: the logo looked ragged.)
+    pub fn logo(&self, ctx: &Context) -> TextureHandle {
+        let pixels = (LOGO_POINTS * ctx.pixels_per_point()).round().clamp(1.0, 1024.0) as usize;
+        let mut logo = self.logo.lock().unwrap_or_else(|e| e.into_inner());
+        if logo.0 != pixels {
+            if let Some(texture) = logo_texture(ctx, pixels) {
+                *logo = (pixels, texture);
+            }
+        }
+        logo.1.clone()
     }
 
     fn draw_fit_in(&self, p: &Painter, name: &str, rect: Rect, tint: Color32) -> bool {
