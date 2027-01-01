@@ -101,11 +101,13 @@ still unverified (`PLAN_LINUX.md`).
     or minimized, so the popup cannot be painted from the main window's
     process). The primary monitor (the one GNOME reports as primary, otherwise
     the first output) draws the card and the dimmed backdrop; the other
-    monitors only dim, so no monitor stays clickable. On GNOME the helpers
-    are windows as large as their monitor instead of fullscreen ones (the
-    Wayland protocol makes compositors paint black under a fullscreen window
-    that is not opaque), so GNOME's top bar stays above the popup and the
-    helper for a second monitor cannot be placed there. The helper windows are
+    monitors only dim, so no monitor stays clickable. On GNOME the card's
+    helper is a window as large as its monitor instead of a fullscreen one
+    (the Wayland protocol makes compositors paint black under a fullscreen
+    window that is not opaque); its pointer is confined to that window, and
+    the other monitors are covered by fullscreen windows, which are black
+    there for that reason. GNOME's top bar stays above the popup, and the
+    helper for a second monitor cannot be placed there. The card's window is
     transparent (25 % of the windows beneath shows through the dim);
     the card is shown at its final size from its first frame and only fades
     in. Every helper asks the

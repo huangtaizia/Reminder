@@ -78,9 +78,12 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
     // and a fullscreen window cannot be resized by the user anyway.
     let mut viewport = popup::popup_viewport_builder(1.0, Some(crate::app::load_window_icon()))
         .with_resizable(true);
-    if !popup::see_through_wayland() {
+    if !popup::see_through_wayland() || !card {
         // (egui-winit shows a window with a monitor fullscreen, so it is
-        // created on the right one only where fullscreen is wanted.)
+        // created on the right one only where fullscreen is wanted: also for
+        // a monitor that is only dimmed on a desktop where the card's
+        // window is not fullscreen, as a plain window cannot be put on a
+        // chosen output there, and such a monitor must not stay usable.)
         viewport = viewport.with_monitor(monitor);
     }
     let options = crate::native_options(viewport);
@@ -209,6 +212,15 @@ impl eframe::App for PopupWorker {
                 self.logged_size = Some((rect.width(), rect.height()));
                 // Give the compositor time to size the window itself.
                 self.fullscreen_next_ms = now_ms() + 400;
+                if popup::see_through_wayland() && self.card {
+                    // The pointer cannot leave the window of the card, so
+                    // no window on another monitor can be clicked while the
+                    // popup is up (on X11 the pointer is confined to the
+                    // whole virtual screen instead, see `popup_frame_setup`).
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(
+                        egui::viewport::CursorGrab::Confined,
+                    ));
+                }
             }
         }
         let focused = ctx.input(|i| i.focused);
@@ -293,9 +305,11 @@ impl PopupWorker {
     /// paints black under a fullscreen window, that size.
     fn enforce_fullscreen(&mut self, ctx: &egui::Context) {
         const MAX_TRIES: u8 = 6;
-        // A window that must not be fullscreen may be kept a little shorter
-        // than its monitor (GNOME's top bar, which stays above it).
-        let min_cover = if popup::see_through_wayland() { 0.98 } else { 0.98 };
+        // (A window that is not fullscreen may be kept a little shorter
+        // than its monitor by the compositor: GNOME's top bar stays above
+        // it.)
+        let plain = popup::see_through_wayland() && self.card;
+        let min_cover = 0.98;
         let rect = ctx.content_rect();
         if self.logged_size != Some((rect.width(), rect.height())) {
             self.logged_size = Some((rect.width(), rect.height()));
@@ -344,7 +358,7 @@ impl PopupWorker {
         }
         self.fullscreen_tries += 1;
         self.fullscreen_next_ms = now_ms() + 500;
-        if popup::see_through_wayland() {
+        if plain {
             crate::dlog!(
                 "Reminder: popup helper {}: window {}x{} pt does not cover the {}x{} pt monitor; that size asked for again (try {}/{})",
                 std::process::id(),
