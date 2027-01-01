@@ -1370,14 +1370,18 @@ pub fn popup_viewport_builder(
             }
         }
         None if see_through_wayland() => {
-            // A plain window as large as the compositor allows a window to
-            // be, instead of a fullscreen one. Maximized from its creation:
-            // the compositor then sends the window its size before the first
+            // A plain window as large as the compositor allows a window to be,
+            // instead of a fullscreen one. Maximized from its creation: the
+            // compositor then sends the window its size before the first
             // frame, so it never appears small and then grows (a window on
-            // Wayland cannot be hidden while it is sized). It is sized
-            // again when the compositor keeps it smaller than its monitor,
-            // see `PopupWorker::enforce_fullscreen`.
-            builder = builder.with_fullscreen(false).with_maximized(true);
+            // Wayland cannot be hidden while it is sized). Its own size is
+            // the largest monitor's as well (eframe clamps the size asked for
+            // to it): a maximized window that is made a normal one again
+            // (see `PopupWorker::enforce_fullscreen`) returns to that size.
+            builder = builder
+                .with_fullscreen(false)
+                .with_maximized(true)
+                .with_inner_size([16384.0, 16384.0]);
         }
         None => {
             builder = builder.with_fullscreen(true);
@@ -1626,8 +1630,8 @@ pub(crate) fn draw_popup(
     // Backdrop
     let backdrop = ui.painter().clone().with_clip_rect(screen);
     // The dim is 60 % opaque: the windows beneath show through at 40 %.
-    // The dim is 60 % opaque: the windows beneath show through at 40 %.
-    backdrop.rect_filled(screen, CornerRadius::ZERO, theme::rgba(0, 0, 0, (0.60 * fade * 255.0) as u8));
+    // The dim is 75 % opaque: the windows beneath show through at 25 %.
+    backdrop.rect_filled(screen, CornerRadius::ZERO, theme::rgba(0, 0, 0, (0.75 * fade * 255.0) as u8));
     if !card {
         // Dimming helper for another monitor: no card, no ✕ button; a click
         // anywhere on that monitor is swallowed (the surface covers it) and

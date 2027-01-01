@@ -106,7 +106,7 @@ still unverified (`PLAN_LINUX.md`).
     Wayland protocol makes compositors paint black under a fullscreen window
     that is not opaque), so GNOME's top bar stays above the popup and the
     helper for a second monitor cannot be placed there. The helper windows are
-    transparent (40 % of the windows beneath shows through the dim);
+    transparent (25 % of the windows beneath shows through the dim);
     the card is shown at its final size from its first frame and only fades
     in. Every helper asks the
     compositor, through `zwp_keyboard_shortcuts_inhibit_v1`, to ignore its own
