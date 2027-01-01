@@ -1313,6 +1313,23 @@ fn layout_sp(
 /// Popup state shared between the main window and the popup window.
 pub type SharedPopup = Arc<Mutex<PopupState>>;
 
+/// Whether the Wayland compositor must show the windows beneath the popup.
+///
+/// The xdg-shell protocol makes a compositor paint a black background under a
+/// fullscreen window that is not opaque, so a see-through popup cannot be
+/// fullscreen there. The window is then a plain window as large as its monitor
+/// instead. On GNOME (Mutter) that is wanted: its black background makes the
+/// popup look like a black screen; the window then stays below GNOME's top
+/// bar and cannot be put on a chosen monitor (the protocol has no way to move
+/// a window), so other compositors keep the fullscreen window.
+pub fn see_through_wayland() -> bool {
+    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"].iter().any(|var| {
+        std::env::var(var)
+            .map(|value| value.to_ascii_lowercase().contains("gnome"))
+            .unwrap_or(false)
+    })
+}
+
 /// The popup's window: borderless, transparent, always on top, covering the
 /// whole virtual screen (or fullscreen where the screen cannot be measured).
 ///
@@ -1350,6 +1367,12 @@ pub fn popup_viewport_builder(
                 // window manager manages it (see `overlay`).
                 builder = builder.with_override_redirect(true).with_visible(false);
             }
+        }
+        None if see_through_wayland() => {
+            // A plain window as large as its monitor (sized once the monitor
+            // is known, see `PopupWorker::enforce_cover`) instead of a
+            // fullscreen one.
+            builder = builder.with_fullscreen(false);
         }
         None => {
             builder = builder.with_fullscreen(true);
@@ -1597,7 +1620,9 @@ pub(crate) fn draw_popup(
 
     // Backdrop
     let backdrop = ui.painter().clone().with_clip_rect(screen);
-    backdrop.rect_filled(screen, CornerRadius::ZERO, theme::rgba(0, 0, 0, (0.32 * fade * 255.0) as u8));
+    // The dim is 60 % opaque: the windows beneath show through at 40 %.
+    // The dim is 60 % opaque: the windows beneath show through at 40 %.
+    backdrop.rect_filled(screen, CornerRadius::ZERO, theme::rgba(0, 0, 0, (0.60 * fade * 255.0) as u8));
     if !card {
         // Dimming helper for another monitor: no card, no ✕ button; a click
         // anywhere on that monitor is swallowed (the surface covers it) and

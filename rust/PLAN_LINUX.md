@@ -276,6 +276,13 @@ Báo lỗi: bấm “Xem trước” hoặc reminder bắn ra thì chỉ có m�
 2. Bỏ animation scale/slide của thẻ (`ease_out_back_card`, `TSTransform`): thẻ hiện đúng kích thước/vị trí ngay từ khung đầu, chỉ giữ fade-in 180 ms của lớp nền.
 3. Headless: `wl6.sh` (weston X11 backend không vẽ gì dưới cửa sổ fullscreen nên pixel nền = đen thay vì màu nền cũ; đã chỉnh probe), `swaytest2.sh`, `svcpop.sh` đạt; `debcheck.sh` 28/28 (đã chỉnh probe màu tương tự). Chưa kiểm trên GNOME thật.
 
+**Đợt 5** (user: vẫn nền đen, muốn trong suốt 60 %):
+
+1. **Nguyên nhân gốc:** giao thức xdg-shell bắt compositor vẽ nền đen dưới cửa sổ fullscreen không đục ("If the fullscreened surface is not opaque, the compositor must make sure that other screen content … are not visible below"), Mutter áp dụng (mutter!2338), weston/sway/niri cũng vậy. Cửa sổ helper fullscreen nên không bao thấy được thứ bên dưới, bất kể alpha của buffer đúng (đã đọc thẳng bộ nhớ chia sẻ: alpha 153/255, ARGB8888; weston-smoke thì blend bình thường). Không có cách nào khắc phục với cửa sổ fullscreen.
+2. Sửa: `popup::see_through_wayland()` (GNOME qua `XDG_CURRENT_DESKTOP`/`XDG_SESSION_DESKTOP`) → helper **không fullscreen**: không `with_monitor` (egui-winit tạo cửa sổ fullscreen khi có monitor), `with_fullscreen(false)`, rồi `enforce_fullscreen` gửi `ViewportCommand::InnerSize(monitor)` cho tới khi phủ ≥ 94 % monitor. Mức làm mờ 0.60 (cửa sổ bên dưới thấy 40 %). Bỏ animation scale thẻ (đợt 4).
+3. Giới hạn trên GNOME (chưa kiểm trên máy thật): thanh trên cùng của GNOME nằm trên popup (cửa sổ không fullscreen không che được nó); không đặt được cửa sổ helper lên màn chỉ định (Wayland không cho client di chuyển cửa sổ) nên màn phụ có thể không được làm mờ/chặn; các compositor khác giữ fullscreen (nền đen theo giao thức).
+4. Headless: weston GL renderer + `XDG_CURRENT_DESKTOP=…GNOME`: pixel nền sau popup = 0.4 × trước (72757c → 2e2f32). `cargo test` 62/62, `wl6.sh`, `swaytest2.sh`, `svcpop.sh` đạt.
+
 ---
 
 **Rủi ro chính**
