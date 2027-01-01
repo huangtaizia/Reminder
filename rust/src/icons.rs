@@ -1,4 +1,4 @@
-﻿use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions};
+use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -39,18 +39,18 @@ pub struct ReminderIconDef {
 }
 
 pub const ICONS: &[ReminderIconDef] = &[
-    ReminderIconDef { id: "water", label: "Uá»‘ng nÆ°á»›c", svg: WATER_SVG },
-    ReminderIconDef { id: "run", label: "Váº­n Ä‘á»™ng", svg: RUN_SVG },
-    ReminderIconDef { id: "email", label: "Gá»­i email", svg: EMAIL_SVG },
-    ReminderIconDef { id: "coffee", label: "Uá»‘ng cafe", svg: COFFEE_SVG },
-    ReminderIconDef { id: "rest", label: "Nghá»‰ ngÆ¡i", svg: REST_SVG },
-    ReminderIconDef { id: "charge", label: "Nháº¯c khÃ©o", svg: CHARGE_SVG },
-    ReminderIconDef { id: "eyes", label: "Nghá»‰ máº¯t", svg: EYES_SVG },
-    ReminderIconDef { id: "food", label: "Ä‚n uá»‘ng", svg: FOOD_SVG },
-    ReminderIconDef { id: "stretch", label: "Giáº£i trÃ­", svg: STRETCH_SVG },
-    ReminderIconDef { id: "bike", label: "Äáº¡p xe", svg: BIKE_SVG },
-    ReminderIconDef { id: "meditate", label: "Thiá»n", svg: MEDITATE_SVG },
-    ReminderIconDef { id: "folder", label: "TÃ i liá»‡u", svg: FOLDER_SVG },
+    ReminderIconDef { id: "water", label: "Uống nước", svg: WATER_SVG },
+    ReminderIconDef { id: "run", label: "Vận động", svg: RUN_SVG },
+    ReminderIconDef { id: "email", label: "Gửi email", svg: EMAIL_SVG },
+    ReminderIconDef { id: "coffee", label: "Uống cafe", svg: COFFEE_SVG },
+    ReminderIconDef { id: "rest", label: "Nghỉ ngơi", svg: REST_SVG },
+    ReminderIconDef { id: "charge", label: "Nhắc khéo", svg: CHARGE_SVG },
+    ReminderIconDef { id: "eyes", label: "Nghỉ mắt", svg: EYES_SVG },
+    ReminderIconDef { id: "food", label: "Ăn uống", svg: FOOD_SVG },
+    ReminderIconDef { id: "stretch", label: "Giải trí", svg: STRETCH_SVG },
+    ReminderIconDef { id: "bike", label: "Đạp xe", svg: BIKE_SVG },
+    ReminderIconDef { id: "meditate", label: "Thiền", svg: MEDITATE_SVG },
+    ReminderIconDef { id: "folder", label: "Tài liệu", svg: FOLDER_SVG },
 ];
 
 const EXTRA_ICONS: &[(&str, &str)] = &[
@@ -77,18 +77,18 @@ pub fn resolve_icon_id(icon_value: &str) -> Option<&'static str> {
         return Some(found.id);
     }
     let mapped = match icon_value {
-        "ðŸ’§" | "ðŸ’‰" => "water",
-        "ðŸƒ" => "run",
-        "âœ‰ï¸" | "âœ‰" => "email",
-        "â˜•" => "coffee",
-        "ðŸ§˜" | "ðŸŒ™" => "rest",
-        "âš¡" | "ðŸ“‹" | "ðŸ“" => "charge",
-        "ðŸ‘€" => "eyes",
-        "ðŸŽ" => "food",
-        "ðŸš²" => "bike",
-        "ðŸŒˆ" => "meditate",
-        "ðŸŽ®" => "stretch",
-        "ðŸ“" | "ðŸŽ¥" => "folder",
+        "💧" | "💉" => "water",
+        "🏃" => "run",
+        "✉️" | "✉" => "email",
+        "☕" => "coffee",
+        "🧘" | "🌙" => "rest",
+        "⚡" | "📋" | "📝" => "charge",
+        "👀" => "eyes",
+        "🍎" => "food",
+        "🚲" => "bike",
+        "🌈" => "meditate",
+        "🎮" => "stretch",
+        "📁" | "🎥" => "folder",
         _ => return None,
     };
     Some(mapped)
@@ -115,6 +115,19 @@ fn empty_texture(ctx: &Context, name: &str) -> TextureHandle {
 #[cfg(test)]
 mod tests {
     use super::logo_pixels;
+
+    #[test]
+    fn the_icon_labels_are_vietnamese() {
+        for icon in super::ICONS {
+            assert!(icon.label.chars().all(|c| c.is_alphabetic() || c == ' '), "{}: {:?}", icon.id, icon.label);
+        }
+        assert_eq!(super::ICONS[0].label, "Uống nước");
+        assert_eq!(super::ICONS[7].label, "Ăn uống");
+        // The emoji the reminders saved by the Electron app hold.
+        assert_eq!(super::resolve_icon_id("💧"), Some("water"));
+        assert_eq!(super::resolve_icon_id("⚡"), Some("charge"));
+        assert_eq!(super::resolve_icon_id("📁"), Some("folder"));
+    }
 
     #[test]
     fn the_resampled_logo_keeps_its_colors_and_its_transparent_margin() {
