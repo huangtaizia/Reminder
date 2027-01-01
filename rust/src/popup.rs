@@ -731,7 +731,7 @@ mod overlay {
                         l.virt.0, l.virt.1, l.virt.2, l.virt.3, l.primary.0, l.primary.1
                     )
                 });
-                eprintln!(
+                crate::dlog!(
                     "Reminder: X11 popup window {window:#x} at {},{} {}x{}; {}",
                     origin.dst_x,
                     origin.dst_y,

@@ -303,13 +303,13 @@ struct Service {
 
 pub fn run_service() -> eframe::Result {
     let Some(lock) = ServiceLock::acquire() else {
-        eprintln!("Reminder: service is already running");
+        crate::dlog!("Reminder: service is already running");
         return Ok(());
     };
     let (tx, rx) = mpsc::channel::<Event>();
     let tray = create_tray(&tx);
     if tray.is_none() {
-        eprintln!("Reminder: failed to create tray icon in the service");
+        crate::dlog!("Reminder: failed to create tray icon in the service");
         return Ok(());
     }
     let sock = socket_path();
@@ -317,7 +317,7 @@ pub fn run_service() -> eframe::Result {
     let listener = match UnixListener::bind(&sock) {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("Reminder: cannot start the tray service: {err}");
+            crate::dlog!("Reminder: cannot start the tray service: {err}");
             return Ok(());
         }
     };
@@ -366,7 +366,7 @@ pub fn run_service() -> eframe::Result {
         autostart_synced: false,
         running: true,
     };
-    eprintln!("Reminder: service started (pid {})", std::process::id());
+    crate::dlog!("Reminder: service started (pid {})", std::process::id());
     service.run(rx);
     Ok(())
 }
@@ -581,7 +581,7 @@ impl Service {
                 if self.ui.as_ref().map(|ui| ui.id) == Some(id) {
                     self.ui = None;
                     self.reap_ui_child();
-                    eprintln!("Reminder: window closed (stays in the tray)");
+                    crate::dlog!("Reminder: window closed (stays in the tray)");
                 }
             }
         }
@@ -635,7 +635,7 @@ impl Service {
                 let _ = tx.send(Event::UiClosed(id));
             });
         let pid = line.trim().strip_prefix("UI ").unwrap_or("?");
-        eprintln!("Reminder: window shown (pid {pid})");
+        crate::dlog!("Reminder: window shown (pid {pid})");
         self.ui = Some(UiConn { id, writer });
         self.ui_starting = None;
     }
@@ -670,11 +670,11 @@ impl Service {
             .spawn()
         {
             Ok(child) => {
-                eprintln!("Reminder: opening window (pid {})", child.id());
+                crate::dlog!("Reminder: opening window (pid {})", child.id());
                 self.ui_child = Some(child);
                 self.ui_starting = Some(Instant::now());
             }
-            Err(err) => eprintln!("Reminder: cannot open the window: {err}"),
+            Err(err) => crate::dlog!("Reminder: cannot open the window: {err}"),
         }
     }
 

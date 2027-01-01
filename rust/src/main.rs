@@ -2,6 +2,7 @@
 
 mod app;
 mod autostart;
+mod diag;
 mod editor;
 mod icons;
 mod model;
@@ -118,7 +119,7 @@ fn main() -> eframe::Result {
                     Ok(Some(stream)) => Some(stream),
                     Ok(None) => return Ok(()),
                     Err(err) => {
-                        eprintln!("Reminder: cannot reach the tray service: {err}");
+                        crate::dlog!("Reminder: cannot reach the tray service: {err}");
                         return Ok(());
                     }
                 }
@@ -130,12 +131,12 @@ fn main() -> eframe::Result {
                     Ok(Some(stream)) => Some(stream),
                     Ok(None) => return Ok(()),
                     Err(err) => {
-                        eprintln!("Reminder: cannot open the window: {err}");
+                        crate::dlog!("Reminder: cannot open the window: {err}");
                         None
                     }
                 }
             } else {
-                eprintln!("Reminder: the tray service did not start; running without it");
+                crate::dlog!("Reminder: the tray service did not start; running without it");
                 None
             }
         } else {

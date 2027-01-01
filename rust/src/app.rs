@@ -160,7 +160,7 @@ impl ReminderApp {
         #[cfg(target_os = "linux")]
         {
             let session = if wayland { "Wayland" } else { "X11" };
-            eprintln!("Reminder: {session} session, pid {}", std::process::id());
+            crate::dlog!("Reminder: {session} session, pid {}", std::process::id());
         }
         // Wayland with a tray: the window process talks to the tray service
         // and leaves scheduling, popups and the tray icon to it.
@@ -604,7 +604,7 @@ impl ReminderApp {
                     #[cfg(target_os = "linux")]
                     if let Some(link) = &self.link {
                         if let Err(err) = link.send_preview(&config) {
-                            eprintln!("Reminder: cannot send the preview to the tray service: {err}");
+                            crate::dlog!("Reminder: cannot send the preview to the tray service: {err}");
                         }
                         continue;
                     }

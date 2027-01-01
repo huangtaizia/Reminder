@@ -73,6 +73,11 @@ still unverified (`PLAN_LINUX.md`).
 
 - Fonts: Noto Sans is bundled (SIL OFL, licence in `assets/fonts/OFL.txt`) so
   Vietnamese text renders the same on every machine.
+- Diagnostics: the lines the app prints about popups, monitors, the tray
+  service and its window process are also appended to
+  `~/.config/Reminder/diagnostic.log` (started again from the top at 256 KB),
+  because the tray service and the popup helpers are started by other
+  processes whose stderr is not visible. Delete the file any time.
 - Tray: uses the StatusNotifierItem (D-Bus) protocol, so it needs a desktop
   environment that provides a tray host (KDE, Xfce, GNOME with an extension,
   ...). When no tray host is registered, the app keeps its window visible

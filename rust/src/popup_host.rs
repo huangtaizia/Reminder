@@ -65,7 +65,7 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
 
     let monitor = job.monitor;
     let card = job.card;
-    eprintln!(
+    crate::dlog!(
         "Reminder: popup helper started on monitor index {monitor} (card: {card}, pid {})",
         std::process::id()
     );
@@ -90,6 +90,8 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 card,
                 surface: wayland_shortcuts::surface_handles(cc),
                 shortcuts: None,
+                size_logged: false,
+                focus_state: None,
             };
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -110,6 +112,22 @@ struct PopupWorker {
     /// the window has keyboard focus; kept alive for as long as the window is
     /// shown.
     shortcuts: Option<wayland_shortcuts::ShortcutGuard>,
+    /// Diagnostics already written for this window: its size, and the last
+    /// keyboard focus state reported.
+    size_logged: bool,
+    focus_state: Option<bool>,
+}
+
+/// The window of the helper as the compositor shows it, for the log.
+fn log_window(ctx: &egui::Context) -> String {
+    let rect = ctx.content_rect();
+    format!(
+        "{}x{} pt at scale {}, window {:?}",
+        rect.width(),
+        rect.height(),
+        ctx.pixels_per_point(),
+        ctx.input(|i| i.viewport().monitor_size)
+    )
 }
 
 impl eframe::App for PopupWorker {
@@ -135,6 +153,24 @@ impl eframe::App for PopupWorker {
             // starts here, so the countdown and the progress bar start
             // full however long the window took to appear.
             popup.mark_shown(now_ms());
+            if !self.size_logged {
+                self.size_logged = true;
+                crate::dlog!(
+                    "Reminder: popup helper {}: card {}, window {}",
+                    std::process::id(),
+                    self.card,
+                    log_window(&ctx)
+                );
+            }
+        }
+        let focused = ctx.input(|i| i.focused);
+        if self.focus_state != Some(focused) {
+            self.focus_state = Some(focused);
+            crate::dlog!(
+                "Reminder: popup helper {}: keyboard focus {}",
+                std::process::id(),
+                if focused { "given" } else { "taken away or not given" }
+            );
         }
         // The compositor gives keyboard focus to the helper on its monitor;
         // from then until the window closes, keep it from taking the user
@@ -312,7 +348,7 @@ impl PopupHost {
                 Ok(None) => remaining.push(worker),
                 Ok(Some(status)) => {
                     if !status.success() {
-                        eprintln!("Reminder: the popup helper exited with {status}");
+                        crate::dlog!("Reminder: the popup helper exited with {status}");
                     }
                     let showing_active =
                         active_id.as_deref() == Some(worker.reminder_id.as_str());
@@ -324,7 +360,7 @@ impl PopupHost {
                     }
                 }
                 Err(err) => {
-                    eprintln!("Reminder: the popup helper cannot be waited for: {err}");
+                    crate::dlog!("Reminder: the popup helper cannot be waited for: {err}");
                     if active_id.as_deref() == Some(worker.reminder_id.as_str()) && worker.card {
                         dismiss = true;
                     }
@@ -370,7 +406,7 @@ impl PopupHost {
             match (self.spawn)(active, now, monitor, card) {
                 Ok(worker) => spawned.push(worker),
                 Err(err) => {
-                    eprintln!("Reminder: cannot show the popup on monitor {monitor}: {err}");
+                    crate::dlog!("Reminder: cannot show the popup on monitor {monitor}: {err}");
                     if card {
                         primary_failed = true;
                     }
@@ -452,7 +488,7 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> i
             return Err(err);
         }
     };
-    eprintln!(
+    crate::dlog!(
         "Reminder: popup helper {} started for {:?} (monitor {monitor}, card {card})",
         child.id(),
         active.reminder.id
@@ -476,7 +512,7 @@ fn display_layout() -> DisplayLayout {
     let connector = primary_connector();
     let layout = layout_from(&names, connector.as_deref());
     if connector.is_some() || !names.is_empty() {
-        eprintln!(
+        crate::dlog!(
             "Reminder: primary monitor connector {connector:?}, outputs {names:?} -> {} output(s), primary {}",
             layout.outputs, layout.primary
         );
@@ -808,7 +844,7 @@ mod wayland_shortcuts {
             let active = self.state.active.len();
             if self.state.reported != Some(active) {
                 self.state.reported = Some(active);
-                eprintln!(
+                crate::dlog!(
                     "Reminder: popup helper {}: keyboard shortcuts inhibitor active on {} of {} seat(s)",
                     std::process::id(),
                     active,
@@ -859,11 +895,11 @@ mod wayland_shortcuts {
         let _probe_registry = probe.display().get_registry(&probe_qh, ());
         let mut globals = Globals::default();
         if let Err(err) = probe_queue.roundtrip(&mut globals) {
-            eprintln!("Reminder: popup helper: Wayland global probe failed: {err}");
+            crate::dlog!("Reminder: popup helper: Wayland global probe failed: {err}");
             return None;
         }
         let Some((manager_name, manager_version)) = globals.manager else {
-            eprintln!(
+            crate::dlog!(
                 "Reminder: popup helper {}: compositor has no keyboard-shortcuts-inhibit; Alt+Tab stays with the compositor",
                 std::process::id()
             );
@@ -899,10 +935,10 @@ mod wayland_shortcuts {
             seats.push(seat);
         }
         if let Err(err) = conn.flush() {
-            eprintln!("Reminder: popup helper: cannot flush shortcuts inhibitor: {err}");
+            crate::dlog!("Reminder: popup helper: cannot flush shortcuts inhibitor: {err}");
             return None;
         }
-        eprintln!(
+        crate::dlog!(
             "Reminder: popup helper {}: keyboard shortcuts inhibitor requested on {} seat(s)",
             std::process::id(),
             inhibitors.len()
