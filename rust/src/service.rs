@@ -429,7 +429,7 @@ fn create_tray(tx: &Sender<Event>) -> Option<TrayIcon> {
     );
     let _ = menu.append_items(&[&open, &sep, &quit]);
 
-    let icon_bytes: &[u8] = include_bytes!("../../public/tray.png");
+    let icon_bytes: &[u8] = include_bytes!("../assets/tray.png");
     let icon = image::load_from_memory(icon_bytes)
         .map(|img| {
             img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3)

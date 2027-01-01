@@ -1,5 +1,6 @@
-node_modules/
-dist/
-release/
-build/
-*.exe
+# Build output
+/rust/target/
+
+# Operating system files
+.DS_Store
+Thumbs.db

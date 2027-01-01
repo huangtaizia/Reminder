@@ -34,7 +34,7 @@
 
 ## Phase 2 — Icon, tray, desktop integration (~0,5–1 ngày)
 
-- Runtime window icon tiếp tục dùng `public/icon.png`; đóng gói thêm icon PNG nhiều kích thước cho `hicolor`.
+- Runtime window icon tiếp tục dùng `assets/icon.png`; đóng gói thêm icon PNG nhiều kích thước cho `hicolor`.
 - Tray Linux qua backend `ksni`/StatusNotifierItem: menu “Mở Reminder” / “Thoát”; kiểm tra double-click/activation vì KSNI có thể chỉ báo activation click, không giống Windows.
 - Thêm `rust/packaging/linux/com.hhv.reminder.desktop`; xác minh `WM_CLASS` thực tế bằng `xprop` rồi đặt `StartupWMClass`.
 - Đổi nhãn “Chạy khi khởi động Windows” thành nhãn phù hợp Linux (hoặc động theo OS).
@@ -162,7 +162,7 @@ Môi trường kiểm: WSL2 Ubuntu, **không có desktop Linux thật**. Toàn b
 - `build-deb.sh` build release rồi đóng gói bằng `fakeroot dpkg-deb --root-owner-group` (không cần root) thành `target/dist/reminder_<phiên bản>-1_amd64.deb`; phiên bản và mô tả lấy từ `Cargo.toml`, `Maintainer` từ tác giả commit cuối (`DEB_MAINTAINER` ghi đè), mức glibc thấp nhất đọc từ phiên bản symbol của chính binary (`objdump`) nên `Depends` luôn khớp bản build.
 - Gói gồm `/usr/bin/reminder`, `com.hhv.reminder.desktop`, 11 icon hicolor, `/usr/share/doc/reminder/` (`copyright`, `THIRD-PARTY-NOTICES.gz`, `changelog.Debian.gz`) và `DEBIAN/{control, md5sums, postinst, postrm}`; `postinst`/`postrm` làm mới cache menu/icon khi có công cụ, và ghi vào đúng root khi dpkg chạy không chroot (`DPKG_ROOT`).
 - `Depends`: `libc6 (>= …)` và các thư viện app nạp lúc chạy bằng `dlopen` chứ không link (`libxcb1`, `libx11-6`, `libxcursor1`, `libxi6`, `libxkbcommon-x11-0`, `libwayland-client0`, `libwayland-cursor0`, `libwayland-egl1`, `libfontconfig1`, `libegl1`, `libvulkan1`); `Recommends: mesa-vulkan-drivers`.
-- Giấy phép: `deb/copyright` (định dạng Debian) ghi Apache-2.0 cho mã nguồn — lấy theo file `LICENSE` trên nhánh `main`; **nhánh `dev` chưa có `LICENSE` và `package.json` vẫn ghi ISC, cần người chủ repo quyết định lại**. Noto Sans (OFL-1.1) và `tray-icon` vendored (MIT/Apache-2.0) có đủ văn bản. `deb/third_party.py` sinh `THIRD-PARTY-NOTICES` liệt kê 309 crate được link vào binary cùng 204 văn bản giấy phép (mỗi văn bản chỉ in một lần).
+- Giấy phép: `deb/copyright` (định dạng Debian) ghi Apache-2.0 cho mã nguồn — lấy theo file `LICENSE` ở gốc repo (bản `2027-01-02`, repo chỉ còn bản Rust: phần Electron đã gỡ khỏi nhánh `dev`, vẫn còn trong lịch sử git). Noto Sans (OFL-1.1) và `tray-icon` vendored (MIT/Apache-2.0) có đủ văn bản. `deb/third_party.py` sinh `THIRD-PARTY-NOTICES` liệt kê 309 crate được link vào binary cùng 204 văn bản giấy phép (mỗi văn bản chỉ in một lần).
 - Mức glibc: build thường bằng toolchain của Ubuntu 26.04 → `libc6 (>= 2.43)`, chỉ cài được trên distro có glibc cùng thế hệ trở lên. `--glibc 2.31` (cần `cargo-zigbuild` + `zig` trong `PATH`; trong WSL đặt ở `~/.cache/reminder-zig`, không cài vào hệ thống) → `libc6 (>= 2.30)`, cài được trên Debian 11 / Ubuntu 20.04 trở lên. Thư mục `rust/.gitattributes` giữ LF cho `*.sh`, `*.desktop` và các file trong `deb/`, vì checkout Windows với `core.autocrlf` sẽ làm hỏng script và `postinst`.
 
 **Trạng thái kiểm (`debcheck.sh`, dùng binary release nằm trong gói, cả hai biến thể trừ khi ghi khác):**

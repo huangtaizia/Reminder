@@ -140,7 +140,7 @@ impl IconSet {
             textures.insert(*key, make_icon_texture(ctx, key, svg, 24.0));
         }
 
-        let logo_bytes: &[u8] = include_bytes!("../../public/icon.png");
+        let logo_bytes: &[u8] = include_bytes!("../assets/icon.png");
         let logo = match image::load_from_memory(logo_bytes) {
             Ok(img) => {
                 let resized = img.resize_exact(160, 160, image::imageops::FilterType::Lanczos3).to_rgba8();

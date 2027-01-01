@@ -9,9 +9,9 @@ use image::imageops::FilterType;
 use std::path::Path;
 
 fn main() {
-    let src: &[u8] = include_bytes!("../../public/icon.png");
+    let src: &[u8] = include_bytes!("../assets/icon.png");
     let img = image::load_from_memory(src)
-        .expect("public/icon.png must decode")
+        .expect("assets/icon.png must decode")
         .to_rgba8();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/linux/icons/hicolor");
     for size in [

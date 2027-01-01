@@ -121,7 +121,7 @@ enum TrayEvent {
 
 
 fn load_window_icon_impl() -> Arc<egui::IconData> {
-    let bytes: &[u8] = include_bytes!("../../public/icon.png");
+    let bytes: &[u8] = include_bytes!("../assets/icon.png");
     if let Ok(img) = image::load_from_memory(bytes) {
         let resized = img.resize_exact(128, 128, image::imageops::FilterType::Lanczos3).to_rgba8();
         return Arc::new(egui::IconData {
@@ -431,7 +431,7 @@ impl ReminderApp {
         );
         let _ = menu.append_items(&[&open, &sep, &quit]);
 
-        let icon_bytes: &[u8] = include_bytes!("../../public/tray.png");
+        let icon_bytes: &[u8] = include_bytes!("../assets/tray.png");
         // Windows draws tray icons at 16-24 px; StatusNotifierItem hosts
         // (Linux) scale the pixmap to their panel, so give them a sharper source.
         let icon_size = if cfg!(target_os = "linux") { 32 } else { 20 };
