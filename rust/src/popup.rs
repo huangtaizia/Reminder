@@ -16,6 +16,15 @@ use std::time::Duration;
 pub const POPUP_MIN_MS: i64 = 60_000;
 pub const POPUP_MAX_MS: i64 = 86_400_000;
 
+/// A popup shown by a helper process (`popup_host`, Wayland) ends with the
+/// helper's own display time, which starts when its window is on screen and
+/// so ends later than the main window's deadline for the popup. The main
+/// window only stops a helper that is still running this long after that
+/// deadline.
+pub const HELPER_GRACE_MS: i64 = 15_000;
+/// How often the main window looks whether such a helper has exited.
+pub const HELPER_POLL_MS: i64 = 250;
+
 #[cfg(target_os = "windows")]
 mod overlay {
     use egui::{Pos2, Rect};
@@ -510,10 +519,17 @@ mod overlay {
                 && self.title_of(window).as_deref() == Some(POPUP_TITLE)
         }
 
-        /// The popup window, searching the first levels of the window tree
-        /// when the cached XID is gone (egui recreates the viewport for
-        /// every popup). Needs the main window's XID, or the main window
-        /// (same title, same pid) would be mistaken for the popup.
+        /// The popup window among the root window's own children when the
+        /// cached XID is gone (egui recreates the viewport for every
+        /// popup). The popup is an override-redirect window, which no
+        /// window manager reparents, so it is always a direct child of the
+        /// root; only those are asked, from the top of the stack down (the
+        /// popup is the window that was raised last). Every candidate is a
+        /// round trip to the server: walking further down the tree asked
+        /// thousands of windows on a real desktop and delayed the popup's
+        /// first frame by seconds. Needs the main window's XID, or the
+        /// main window (same title, same pid) would be mistaken for the
+        /// popup.
         fn locate_popup(&mut self) -> Option<Window> {
             if self.main_window == NONE {
                 return None;
@@ -525,24 +541,17 @@ mod overlay {
                 self.popup = NONE;
                 self.keyboard_grabbed = false;
             }
-            let mut level = vec![self.root];
-            for _ in 0..4 {
-                let mut next = Vec::new();
-                for window in level {
-                    let Ok(reply) = self.conn.query_tree(window) else { break };
-                    let Ok(tree) = reply.reply() else { break };
-                    for child in tree.children {
-                        if self.is_popup(child) {
-                            self.popup = child;
-                            return Some(child);
-                        }
-                        next.push(child);
-                    }
+            let children = self
+                .conn
+                .query_tree(self.root)
+                .ok()
+                .and_then(|reply| reply.reply().ok())
+                .map(|tree| tree.children)?;
+            for child in children.into_iter().rev() {
+                if self.is_popup(child) {
+                    self.popup = child;
+                    return Some(child);
                 }
-                if next.is_empty() {
-                    break;
-                }
-                level = next;
             }
             None
         }
@@ -1149,8 +1158,27 @@ pub fn clamp_display_ms(ms: i64) -> i64 {
 #[derive(Clone)]
 pub struct ActivePopup {
     pub reminder: Reminder,
+    /// When the popup was activated (the reminder fired): its intro
+    /// animation runs from here.
     pub start_at_ms: i64,
     pub display_ms: i64,
+    /// When the popup window was first on screen: its display time (the
+    /// countdown, the progress bar and the moment it closes) counts from
+    /// here, so both start full however long the window took to appear.
+    /// None until the window is shown.
+    pub shown_at_ms: Option<i64>,
+}
+
+impl ActivePopup {
+    /// The display time gone by at `now`.
+    pub fn elapsed_ms(&self, now: i64) -> i64 {
+        (now - self.shown_at_ms.unwrap_or(self.start_at_ms)).max(0)
+    }
+
+    /// When the display time is over.
+    pub fn deadline_ms(&self) -> i64 {
+        self.shown_at_ms.unwrap_or(self.start_at_ms) + self.display_ms
+    }
 }
 
 #[derive(Default)]
@@ -1164,12 +1192,26 @@ impl PopupState {
         self.active.is_some()
     }
 
+    /// The popup window is on screen (called from the first frame painted
+    /// after it was mapped): its display time starts now, so the countdown
+    /// and the progress bar start full however long the window took to
+    /// appear. Only once per popup, and not once its display time has run
+    /// out (the popup is being closed then).
+    pub fn mark_shown(&mut self, now: i64) {
+        if let Some(active) = self.active.as_mut() {
+            if active.shown_at_ms.is_none() && active.elapsed_ms(now) < active.display_ms {
+                active.shown_at_ms = Some(now);
+            }
+        }
+    }
+
     fn activate(&mut self, reminder: Reminder, now: i64) {
         let display_ms = clamp_display_ms(reminder.config.display_ms);
         self.active = Some(ActivePopup {
             reminder,
             start_at_ms: now,
             display_ms,
+            shown_at_ms: None,
         });
 
     }
@@ -1207,9 +1249,18 @@ impl PopupState {
     /// Auto-close the active popup once its display duration has elapsed.
     /// Returns true if the active popup changed.
     pub fn tick(&mut self, now: i64) -> bool {
+        self.tick_with_grace(now, 0)
+    }
+
+    /// Auto-close the active popup once its display duration plus
+    /// `grace_ms` has elapsed (the main process leaves a popup that a
+    /// helper process shows to the helper's own display time, which starts
+    /// when its window is on screen, and only stops a helper that
+    /// overstays).
+    pub fn tick_with_grace(&mut self, now: i64, grace_ms: i64) -> bool {
         let mut changed = false;
         if let Some(active) = &self.active {
-            if now - active.start_at_ms >= active.display_ms {
+            if active.elapsed_ms(now) >= active.display_ms + grace_ms {
                 self.dismiss(now);
                 changed = true;
             }
@@ -1218,7 +1269,7 @@ impl PopupState {
     }
 
     pub fn next_deadline_ms(&self) -> Option<i64> {
-        self.active.as_ref().map(|a| a.start_at_ms + a.display_ms)
+        self.active.as_ref().map(ActivePopup::deadline_ms)
     }
 }
 
@@ -1393,6 +1444,14 @@ pub fn render_popup(
     let dismissed = ctx.show_viewport_immediate(popup_viewport_id(), builder, |ui, _class| {
         let cctx = ui.ctx().clone();
         let unshown = popup_frame_setup(&cctx);
+        if !unshown {
+            // The window has been on screen since the frame that showed it
+            // (see `popup_frame_setup`): its display time starts in this
+            // frame, not when the reminder fired, so the countdown and the
+            // progress bar start full however long the window took to
+            // appear.
+            popup.mark_shown(now);
+        }
         let close = draw_popup(&cctx, ui, &mut popup, icons);
         if unshown {
             // Viewport commands run after this frame has been swapped, so
@@ -1401,7 +1460,7 @@ pub fn render_popup(
         }
         if let Some(active) = popup.active.as_ref() {
             let elapsed = (now - active.start_at_ms).max(0);
-            let remain = (active.display_ms - elapsed).max(0);
+            let remain = (active.display_ms - active.elapsed_ms(now)).max(0);
             request_popup_repaint(&cctx, elapsed, remain);
         }
         close
@@ -1437,7 +1496,7 @@ pub struct PopupJob {
 #[cfg(target_os = "linux")]
 impl PopupJob {
     pub fn new(active: &ActivePopup, now: i64, monitor: usize) -> Self {
-        let elapsed = (now - active.start_at_ms).clamp(0, active.display_ms);
+        let elapsed = active.elapsed_ms(now).clamp(0, active.display_ms);
         Self {
             config: active.reminder.config.clone(),
             display_ms: active.display_ms - elapsed,
@@ -1460,10 +1519,27 @@ impl PopupJob {
                 },
                 start_at_ms: now,
                 display_ms: self.display_ms,
+                shown_at_ms: None,
             }),
             queue: VecDeque::new(),
         }
     }
+}
+
+/// Coverage of the card's rounded bottom edge over the progress bar, in
+/// the bar's own coordinates: `x` runs from the card's inner-left edge
+/// (inside the border) to its inner-right edge, i.e. over `bar_w`, the
+/// card's inner width; `y` runs from the top of the bar (0) to its bottom
+/// (`progress_h`). The track and the fill are clipped by it, like
+/// `overflow: hidden` on the card.
+fn bar_clip_coverage(x: f32, y: f32, bar_w: f32, inner_h: f32, progress_h: f32) -> f32 {
+    theme::rounded_rect_coverage(
+        x,
+        inner_h - progress_h + y,
+        bar_w,
+        inner_h,
+        [0.0, 0.0, 17.0, 17.0],
+    )
 }
 
 /// Paint the popup card. Returns true if the user asked to close it (Esc or ✕).
@@ -1552,7 +1628,8 @@ pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons:
         Some(32.0),
         inner_w,
     );
-    let remain = (active.display_ms - elapsed).max(0);
+    // The display time counts from the moment the window is on screen.
+    let remain = (active.display_ms - active.elapsed_ms(now)).max(0);
     let countdown = fmt_countdown(remain);
     let urgent = remain <= 10_000;
     let cd_color = if urgent {
@@ -1677,14 +1754,17 @@ pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons:
     );
 
     // Progress bar at the bottom edge (inside the card border, clipped by
-    // the card's rounded bottom corners like `overflow: hidden`).
+    // the card's rounded bottom corners like `overflow: hidden`). The bar
+    // spans the card's inner width, border to border: the text column
+    // (`inner_w`) is narrower by the padding, and clipping the fill to it
+    // cut the bar at ~87 % of its length.
     let track = Rect::from_min_max(
         Pos2::new(card_rect.left() + border, card_rect.bottom() - border - progress_h),
         Pos2::new(card_rect.right() - border, card_rect.bottom() - border),
     );
     let inner_h = (card_h - border * 2.0).max(progress_h);
+    let bar_w = (card_w - border * 2.0).max(1.0);
     let track_color = theme::rgba(255, 255, 255, 15);
-    let inner_w_l = inner_w;
     theme::linear_gradient_masked(
         &p,
         "popup_bar_track",
@@ -1693,13 +1773,7 @@ pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons:
         &[(0.0, track_color), (1.0, track_color)],
         card_h.to_bits() as u64,
         move |u: f32, v: f32, _px: f32, _py: f32| {
-            theme::rounded_rect_coverage(
-                u * inner_w_l,
-                inner_h - progress_h + v * progress_h,
-                inner_w_l,
-                inner_h,
-                [0.0, 0.0, 17.0, 17.0],
-            )
+            bar_clip_coverage(u * bar_w, v * progress_h, bar_w, inner_h, progress_h)
         },
     );
     let frac = if active.display_ms > 0 {
@@ -1729,13 +1803,7 @@ pub(crate) fn draw_popup(cctx: &Context, ui: &Ui, popup: &mut PopupState, icons:
                     progress_h,
                     [0.0, 4.0, 4.0, 0.0],
                 );
-                let card = theme::rounded_rect_coverage(
-                    u * fw,
-                    inner_h - progress_h + v * progress_h,
-                    inner_w_l,
-                    inner_h,
-                    [0.0, 0.0, 17.0, 17.0],
-                );
+                let card = bar_clip_coverage(u * fw, v * progress_h, bar_w, inner_h, progress_h);
                 own.min(card)
             },
         );
@@ -1846,6 +1914,98 @@ mod tests {
         assert_eq!(popup.next_deadline_ms(), Some(POPUP_MAX_MS));
 
         assert_eq!(clamp_display_ms(300_000), 300_000);
+    }
+
+    #[test]
+    fn the_display_time_starts_when_the_popup_window_is_on_screen() {
+        let mut popup = PopupState::default();
+        popup.show(reminder("slow", 60_000), 1_000);
+        // Not on screen yet: the display time counts from the reminder
+        // firing, so a popup whose window never appears still closes.
+        assert_eq!(popup.next_deadline_ms(), Some(61_000));
+        assert!(!popup.tick(30_000));
+
+        // The window is on screen 3 s later: the countdown and the progress
+        // bar start full, and the popup closes a display time after that.
+        popup.mark_shown(4_000);
+        assert_eq!(popup.active.as_ref().unwrap().elapsed_ms(4_000), 0);
+        assert_eq!(popup.active.as_ref().unwrap().deadline_ms(), 64_000);
+        assert_eq!(popup.next_deadline_ms(), Some(64_000));
+        assert!(!popup.tick(63_999));
+        assert!(popup.tick(64_000));
+        assert!(!popup.is_active());
+
+        // Only once per popup: the display time is not started again.
+        let mut popup = PopupState::default();
+        popup.show(reminder("slow", 60_000), 1_000);
+        popup.mark_shown(4_000);
+        popup.mark_shown(9_000);
+        assert_eq!(popup.active.as_ref().unwrap().elapsed_ms(9_000), 5_000);
+        assert_eq!(popup.next_deadline_ms(), Some(64_000));
+    }
+
+    #[test]
+    fn a_popup_whose_display_time_ran_out_before_it_was_shown_is_not_revived() {
+        let mut popup = PopupState::default();
+        popup.show(reminder("late", 60_000), 0);
+        popup.mark_shown(70_000);
+        assert_eq!(popup.active.as_ref().unwrap().shown_at_ms, None);
+        assert_eq!(popup.next_deadline_ms(), Some(60_000));
+        assert!(popup.tick(70_000));
+        assert!(!popup.is_active());
+    }
+
+    #[test]
+    fn a_popup_shown_by_a_helper_closes_after_its_grace() {
+        let mut popup = PopupState::default();
+        popup.show(reminder("first", 60_000), 0);
+        popup.show(reminder("second", 60_000), 1_000);
+        // The main window's deadline is over, the helper is still showing
+        // the popup (its own display time started later).
+        assert!(!popup.tick_with_grace(60_000, HELPER_GRACE_MS));
+        assert!(!popup.tick_with_grace(74_999, HELPER_GRACE_MS));
+        // A helper that overstays is stopped.
+        assert!(popup.tick_with_grace(75_000, HELPER_GRACE_MS));
+        assert_eq!(popup.active.as_ref().unwrap().reminder.id, "second");
+        // The next popup is shown by the main window itself: no grace.
+        assert!(!popup.tick_with_grace(75_000, 0));
+        assert!(popup.tick_with_grace(135_000, 0));
+        assert!(!popup.is_active());
+    }
+
+    #[test]
+    fn the_card_clip_keeps_a_full_progress_bar_uncut() {
+        // A 480 pt card (the widest), 1 pt border and 28 pt padding: the
+        // text column is 422 pt wide, the bar spans the 478 pt inner width.
+        let (card_w, border, pad_x) = (480.0_f32, 1.0_f32, 28.0_f32);
+        let inner_w = card_w - border * 2.0 - pad_x * 2.0;
+        let bar_w = card_w - border * 2.0;
+        let (inner_h, progress_h) = (300.0_f32, 4.0_f32);
+        assert_eq!(inner_w, 422.0);
+        assert_eq!(bar_w, 478.0);
+        // A full bar is visible over its whole length along every row but
+        // the last pixels rounding into the card's bottom corners.
+        for y in [0.5_f32, progress_h / 2.0, progress_h - 0.5] {
+            // (17 pt in: the card's rounded bottom corners (radius 17) round
+            // the first/last few pixels of the bar off, see below.)
+            assert_eq!(bar_clip_coverage(17.0, y, bar_w, inner_h, progress_h), 1.0);
+            assert_eq!(bar_clip_coverage(inner_w, y, bar_w, inner_h, progress_h), 1.0);
+            assert_eq!(bar_clip_coverage(inner_w + 30.0, y, bar_w, inner_h, progress_h), 1.0);
+            assert_eq!(bar_clip_coverage(bar_w - 30.0, y, bar_w, inner_h, progress_h), 1.0);
+        }
+        // The bottom corners round the ends of the bar off.
+        assert!(bar_clip_coverage(1.0, progress_h / 2.0, bar_w, inner_h, progress_h) < 1.0);
+        assert!(bar_clip_coverage(bar_w - 0.5, progress_h - 0.5, bar_w, inner_h, progress_h) < 1.0);
+        // Clipping the fill to the text column instead (the bug) cut a full
+        // bar at 422 pt: 88 % of its length, whatever the remaining time.
+        let at_column_end = theme::rounded_rect_coverage(
+            inner_w + 1.0,
+            inner_h - progress_h + progress_h / 2.0,
+            inner_w,
+            inner_h,
+            [0.0, 0.0, 17.0, 17.0],
+        );
+        assert!(at_column_end < 0.5);
     }
 
     #[test]

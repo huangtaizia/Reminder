@@ -198,6 +198,25 @@ Lỗi báo trên Ubuntu: (1) nền dim **nháy trên màn phụ** khi popup xu�
 
 **Chưa kiểm chứng (vẫn cần desktop Linux thật)**: compositor thật (GNOME/KWin/Xfce) — frame đầu được map sau khi vẽ, nền dim trong suốt; đa màn hình thật với RandR (virtual screen, primary, thẻ giữa màn chính, focus giữa hai màn); GNOME Wayland thật (dò primary qua D-Bus trên Mutter thật); CPU trên máy có GPU; KWin/Sway/Hyprland (không có D-Bus Mutter → popup ở output đầu).
 
+## Sửa lỗi thanh progress bar (báo từ Ubuntu)
+
+Lỗi báo: khi popup hiện, thanh progress bar không full đủ bề rộng popup; thời gian chạy một lúc (3–4 s) rồi thanh mới bắt đầu rút ngắn lại.
+
+**Nguyên nhân**
+
+1. **Thanh bị cắt ở ~87 % (lỗi vẽ, ảnh hưởng cả Windows).** Trong `draw_popup`, phần clip theo mép dưới bo góc của thẻ (`rounded_rect_coverage` ... `[0, 0, 17, 17]`) cho **cả track lẫn fill** dùng `inner_w` — bề rộng cột chữ (thẻ 480 pt − 2 viền − 2×28 lề = 422 pt) — thay vì bề rộng bên trong thẻ (`card_w − 2·border` = 478 pt = bề rộng track). Fill vì vậy bị cắt cứng tại 721 + 422 = 1143 px (thực tế ~1137 px do cung bo góc 17), tức ~87 % chiều dài thanh; gradient bên trong vẫn co lại theo `frac` nên mắt thấy thanh **đứng yên** cho tới khi `frac` < 87 % (13 % thời gian hiển thị: ~8 s với `displayMs` 60 s), rồi mới ngắn lại. Bằng chứng: ảnh chụp Xvfb ở +0,06 s và +3,1 s đều có fill kết thúc tại x≈1136 trong khi màu gradient tại cùng x đậm dần (bị nén lại). Sửa: hàm `bar_clip_coverage(x, y, bar_w, inner_h, progress_h)` dùng `bar_w = card_w − 2·border` cho cả track và fill; unit test `the_card_clip_keeps_a_full_progress_bar_uncut` (điểm giữa thanh tại x = 422…452 phủ kín; mép phải vẫn bo theo góc thẻ; clip theo cột chữ cũ cắt < 0,5).
+2. **Vòng quét cửa sổ X11 (chậm frame đầu).** `Session::locate_popup` duyệt cây cửa sổ X **4 tầng** từ root, mỗi cửa sổ một round-trip; trên desktop thật hàng nghìn cửa sổ → hàng giây, chạy trong `popup_frame_setup` **trước** frame đầu. Sửa: popup là override-redirect nên luôn là con trực tiếp của root → chỉ hỏi các con trực tiếp của root, duyệt ngược từ đỉnh stack (cửa sổ vừa raise), vẫn ưu tiên XID đã cache.
+3. **Mốc thời gian hiển thị.** `start_at_ms` (lúc reminder bắn) là mốc của cả đếm ngược lẫn thanh, nên mọi thời gian cửa sổ chậm hiện đều bị trừ vào thời gian hiển thị. Thêm `ActivePopup.shown_at_ms`: `PopupState::mark_shown(now)` đặt một lần ở frame **sau** frame đã map cửa sổ (`render_popup` gọi khi `popup_frame_setup` trả false; helper Wayland như vậy; Windows không đổi vì `enforce_popup()` luôn false → frame 1), chỉ khi chưa hết giờ; `elapsed_ms`/`deadline_ms`/`tick`/`next_deadline_ms`/`draw_popup`/`render_popup`/`PopupJob::new` dùng mốc này; intro (fade, card_in) vẫn theo `start_at_ms` để không chớp. Trên Wayland, tiến trình chính không tự `tick` popup helper đang hiện (`PopupHost::is_showing()`): chỉ ép đóng helper quá hạn `HELPER_GRACE_MS` = 15 s (`tick_with_grace`) và khi đó ngủ tối thiểu `HELPER_POLL_MS` = 250 ms mỗi lần thức (tránh vòng lặp dày khi deadline đã qua); helper tự kết thúc theo đồng hồ của chính nó.
+
+**Đã kiểm headless (WSL2)**
+
+- `cargo test`: 56/56 (Linux), 43/43 (Windows) — thêm 4 test: đếm ngược/thanh reset theo `mark_shown` (một lần, không hồi sinh popup đã hết giờ), `tick_with_grace`, `PopupJob::new` theo mốc shown, clip thanh. Build debug/release 0 warning.
+- `x11busy.sh` (Xvfb :77 + openbox + ~14 700 cửa sổ X thêm): bản trước (`reminder-before-scanfix`): popup hiện sau 0,08 s nhưng thanh **86,6 %** lúc +0,05 s và vẫn **86,6 %** lúc +3,09 s (đứng yên — đúng lỗi user báo); bản mới: **98,3 %** lúc +0,06 s (mép phải bo theo góc thẻ thành 17 pt) và **94,8 %** lúc +3,10 s (= 1 − 3,1/60) → thanh đầy và rút ngay. Trên Xvfb, bản cũ chỉ chậm 0,08 s so với 0,12 s của bản mới (X server cục bộ trong WSL trả lời rất nhanh), nên chưa đo được độ trễ hàng giây như desktop thật; sửa vòng quét là để loại nguyên nhân đó.
+- `x11reg.sh`, `x11min.sh`, `wl6.sh`, `wlmon.sh`: đạt như trên (Esc/✕/timeout, focus trả về, main thu nhỏ vẫn hiện, helper không sót, không panic). `cpuwl.sh release`: helper 44–48 %, main 0 %; `cpu1.sh openbox release`: main rảnh 0 %, popup 97 % gồm intro / 73 % ổn định (llvmpipe).
+- Gói `.deb` build lại (zig glibc 2.31, `libc6 (>= 2.30)`), `debcheck.sh` **28/28**: sửa kiểm override-redirect (`Override Redirect State` — trước đây sai hoa/thường nên luôn fail), thêm kiểm thanh progress lúc popup hiện: 98,3 % bề rộng trong thẻ. Bản trong `rust/target/dist/` và `~/.cache/reminder-target/dist-zig/` giống nhau.
+
+**Chưa kiểm chứng**: desktop thật nhiều cửa sổ/nhiều màn (độ trễ frame đầu, vị trí thanh sau khi sửa), so sánh trực quan với bản Windows/Electron, GNOME Wayland thật (đồng hồ helper + grace 15 s).
+
 ---
 
 **Rủi ro chính**

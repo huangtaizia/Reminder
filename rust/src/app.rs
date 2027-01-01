@@ -642,7 +642,18 @@ impl eframe::App for ReminderApp {
         for r in due {
             self.popup_lock().show(r, now);
         }
-        self.popup_lock().tick(now);
+        // Wayland: the popup is shown by a helper process whose own display
+        // time (it starts when its window is on screen) ends it; only a
+        // helper that overstays is stopped here.
+        #[cfg(target_os = "linux")]
+        let helper_shows = self
+            .popup_host
+            .as_ref()
+            .is_some_and(|host| host.is_showing(&self.popup));
+        #[cfg(not(target_os = "linux"))]
+        let helper_shows = false;
+        self.popup_lock()
+            .tick_with_grace(now, if helper_shows { popup::HELPER_GRACE_MS } else { 0 });
 
         // Wayland: the popup is shown by a helper process.
         #[cfg(target_os = "linux")]
@@ -682,7 +693,13 @@ impl eframe::App for ReminderApp {
         if let Some(deadline) = self.popup_lock().next_deadline_ms() {
             next_wake = next_wake.min(deadline);
         }
-        let delay = (next_wake - now).max(10) as u64;
+        let delay = if helper_shows {
+            // The popup's own deadline is over and only the helper's exit is
+            // awaited: look for it no faster than the popup is painted.
+            (next_wake - now).max(popup::HELPER_POLL_MS)
+        } else {
+            (next_wake - now).max(10)
+        } as u64;
         ctx.request_repaint_after(Duration::from_millis(delay.min(60_000)));
     }
 

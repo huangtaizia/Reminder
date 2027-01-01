@@ -113,9 +113,15 @@ impl eframe::App for PopupWorker {
             return;
         }
 
-        // (The popup window of the helper is shown by eframe itself: nothing
-        // is pending here, see `popup::popup_frame_setup`.)
-        let _ = popup::popup_frame_setup(&ctx);
+        // (The popup window of the helper is shown by eframe itself after
+        // its first frame: `popup_frame_setup` only says which frame is
+        // the first one after that, see `popup::render_popup`.)
+        if !popup::popup_frame_setup(&ctx) {
+            // On screen since the frame that showed it: the display time
+            // starts here, so the countdown and the progress bar start
+            // full however long the window took to appear.
+            popup.mark_shown(now_ms());
+        }
         let close = popup::draw_popup(&ctx, ui, &mut popup, &self.icons);
         if close {
             popup.dismiss(now_ms());
@@ -127,7 +133,7 @@ impl eframe::App for PopupWorker {
             // need (a repaint on every frame kept a CPU core busy).
             let now = now_ms();
             let elapsed = (now - active.start_at_ms).max(0);
-            let remain = (active.display_ms - elapsed).max(0);
+            let remain = (active.display_ms - active.elapsed_ms(now)).max(0);
             popup::request_popup_repaint(&ctx, elapsed, remain);
         } else {
             close_window(&ctx);
@@ -277,6 +283,18 @@ impl PopupHost {
             self.failed.push(active.reminder.id.clone());
             eprintln!("Reminder: cannot show the popup: {err}");
         }
+    }
+
+    /// Whether a helper is running for the popup that is active. The
+    /// helper's own display time ends it (it starts when its window is on
+    /// screen, later than the main window's deadline for the popup), so the
+    /// main window only stops a helper that overstays (see `logic` in
+    /// `app.rs`).
+    pub fn is_showing(&self, popup: &SharedPopup) -> bool {
+        let popup = popup.lock().unwrap_or_else(|e| e.into_inner());
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| shown_id(&popup) == Some(worker.reminder_id.as_str()))
     }
 
     /// Stops the helper, e.g. when the app quits.
@@ -777,6 +795,11 @@ mod tests {
 
         let job = PopupJob::new(&active, 31_000, 0);
         assert_eq!(job.display_ms, 30_000);
+        // Once the popup window was on screen the remaining time counts
+        // from that moment, not from the reminder firing.
+        let mut shown = active.clone();
+        shown.shown_at_ms = Some(30_000);
+        assert_eq!(PopupJob::new(&shown, 31_000, 0).display_ms, 59_000);
         let state = job.into_popup_state(40_000);
         assert_eq!(state.active.as_ref().unwrap().display_ms, 30_000);
         assert_eq!(state.active.as_ref().unwrap().start_at_ms, 40_000);

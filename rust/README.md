@@ -103,6 +103,10 @@ still unverified (`PLAN_LINUX.md`).
     start only minimize the window; bring it back through the compositor's
     own task switcher (taskbar, overview, Alt+Tab), as the tray menu cannot
     restore it.
+  - The countdown and the progress bar count from the moment the popup window
+    is on screen, not from when the reminder fired, so both start full even if
+    the window takes a moment to appear; the bar spans the whole width inside
+    the card's border.
   - The popup window repaints only as often as its countdown, clock and
     progress bar need (full rate during its short intro, then a few frames per
     second), so it does not keep a CPU core or a software renderer busy for
