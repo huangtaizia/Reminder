@@ -1,9 +1,0 @@
-#!/usr/bin/env bash
-# Build .5 only: the .deb (zig target) and copy it to the dist folder.
-O=/mnt/c/Users/Huang/AppData/Local/Temp/opencode
-pkill -f 'wlsync.py' 2>/dev/null; pkill -f 'reminder-target/release/reminder' 2>/dev/null
-bash "$O/cleanup.sh"
-bash "$O/debbuild.sh" 2>&1 | tail -n 4
-cp "$HOME/.cache/reminder-target/dist-zig/reminder_2.1.0-1_amd64.deb" "/mnt/d/Personal Projects/Reminder/rust/target/dist/" && echo copied
-grep -c '2027-01-02.5' "$HOME/.cache/reminder-target/dist-zig/"*/reminder 2>/dev/null | head -n 2
-true
