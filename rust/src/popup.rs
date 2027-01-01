@@ -1323,11 +1323,12 @@ pub type SharedPopup = Arc<Mutex<PopupState>>;
 /// bar and cannot be put on a chosen monitor (the protocol has no way to move
 /// a window), so other compositors keep the fullscreen window.
 pub fn see_through_wayland() -> bool {
-    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"].iter().any(|var| {
-        std::env::var(var)
-            .map(|value| value.to_ascii_lowercase().contains("gnome"))
-            .unwrap_or(false)
-    })
+    is_wayland()
+        && ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"].iter().any(|var| {
+            std::env::var(var)
+                .map(|value| value.to_ascii_lowercase().contains("gnome"))
+                .unwrap_or(false)
+        })
 }
 
 /// The popup's window: borderless, transparent, always on top, covering the
@@ -1369,10 +1370,14 @@ pub fn popup_viewport_builder(
             }
         }
         None if see_through_wayland() => {
-            // A plain window as large as its monitor (sized once the monitor
-            // is known, see `PopupWorker::enforce_cover`) instead of a
-            // fullscreen one.
-            builder = builder.with_fullscreen(false);
+            // A plain window as large as the compositor allows a window to
+            // be, instead of a fullscreen one. Maximized from its creation:
+            // the compositor then sends the window its size before the first
+            // frame, so it never appears small and then grows (a window on
+            // Wayland cannot be hidden while it is sized). It is sized
+            // again when the compositor keeps it smaller than its monitor,
+            // see `PopupWorker::enforce_fullscreen`.
+            builder = builder.with_fullscreen(false).with_maximized(true);
         }
         None => {
             builder = builder.with_fullscreen(true);

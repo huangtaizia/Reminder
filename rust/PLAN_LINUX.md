@@ -282,6 +282,7 @@ Báo lỗi: bấm “Xem trước” hoặc reminder bắn ra thì chỉ có m�
 2. Sửa: `popup::see_through_wayland()` (GNOME qua `XDG_CURRENT_DESKTOP`/`XDG_SESSION_DESKTOP`) → helper **không fullscreen**: không `with_monitor` (egui-winit tạo cửa sổ fullscreen khi có monitor), `with_fullscreen(false)`, rồi `enforce_fullscreen` gửi `ViewportCommand::InnerSize(monitor)` cho tới khi phủ ≥ 94 % monitor. Mức làm mờ 0.60 (cửa sổ bên dưới thấy 40 %). Bỏ animation scale thẻ (đợt 4).
 3. Giới hạn trên GNOME (chưa kiểm trên máy thật): thanh trên cùng của GNOME nằm trên popup (cửa sổ không fullscreen không che được nó); không đặt được cửa sổ helper lên màn chỉ định (Wayland không cho client di chuyển cửa sổ) nên màn phụ có thể không được làm mờ/chặn; các compositor khác giữ fullscreen (nền đen theo giao thức).
 4. Headless: weston GL renderer + `XDG_CURRENT_DESKTOP=…GNOME`: pixel nền sau popup = 0.4 × trước (72757c → 2e2f32). `cargo test` 62/62, `wl6.sh`, `swaytest2.sh`, `svcpop.sh` đạt.
+5. Sửa lỗi user báo trên Ubuntu Wayland: popup hiện cỡ nhỏ (800×600) rồi mới phóng to (build `2027-01-01.6`). winit không ẩn được cửa sổ trên Wayland, nên cửa sổ helper trên GNOME giờ được tạo ở trạng thái maximized (`with_maximized(true)`): compositor gửi kích thước trước khung hình đầu. Chỉ khi vẫn phủ dưới 94 % monitor thì bỏ maximize và xin kích thước monitor. `see_through_wayland` chỉ đúng trên Wayland (trước đó đúng cả với GNOME chạy X11). Headless weston: khung hình đầu 1918×1143, không còn bước 800×600.
 
 ---
 

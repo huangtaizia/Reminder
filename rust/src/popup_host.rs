@@ -355,6 +355,9 @@ impl PopupWorker {
                 self.fullscreen_tries,
                 MAX_TRIES
             );
+            // (Sized by the compositor while maximized: the window is made
+            // a normal one first.)
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::Vec2::new(
                 monitor.x,
                 monitor.y,
