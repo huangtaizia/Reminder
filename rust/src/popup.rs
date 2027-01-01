@@ -39,13 +39,15 @@ mod overlay {
         GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, GWL_EXSTYLE,
         HWND_TOPMOST, IsIconic, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
         SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SetForegroundWindow, SetWindowPos, ShowWindow,
-        WS_EX_TOPMOST,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, IsWindowVisible, SetForegroundWindow,
+        SetWindowPos, ShowWindow, WS_EX_TOPMOST,
     };
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 
     static LAST_TOP_ASSERT: AtomicU32 = AtomicU32::new(0);
     /// The popup window whose DWM transitions are switched off already.
+    /// The popup window Windows last refused to switch the animation off
+    /// for (so that it is logged once per window, not once per frame).
     static TRANSITIONS_OFF: AtomicU32 = AtomicU32::new(0);
 
     /// `DWMWA_TRANSITIONS_FORCEDISABLED`: the window then appears without
@@ -54,24 +56,20 @@ mod overlay {
 
     /// The popup must be on screen at once, at its final place and size;
     /// Windows' own animation for a window that appears moves the whole
-    /// overlay. Switched off for the window as soon as it is found (while
-    /// it is still hidden, before its first frame shows it).
+    /// overlay. The popup window is created hidden (see
+    /// `popup_viewport_builder`) and shown once its first frame is painted
+    /// (`popup::render_popup`); this is called for it on every frame, so it
+    /// is set before the window first shows, for every new popup window.
     unsafe fn disable_transitions(hwnd: HWND) {
-        let hwnd = hwnd as usize as u32;
-        if TRANSITIONS_OFF
-            .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
+        let key = hwnd as usize as u32;
         let disabled: i32 = 1;
         let result = DwmSetWindowAttribute(
-            hwnd as HWND,
+            hwnd,
             DWMWA_TRANSITIONS_FORCEDISABLED,
             &disabled as *const i32 as *const core::ffi::c_void,
             core::mem::size_of::<i32>() as u32,
         );
-        if result < 0 {
+        if result < 0 && TRANSITIONS_OFF.swap(key, Ordering::AcqRel) != key {
             crate::dlog!("Reminder: popup window: Windows would not switch its window animation off ({result:#x})");
         }
     }
@@ -231,6 +229,9 @@ mod overlay {
                 false
             };
             if fg != hwnd || bounds_changed || now.wrapping_sub(last) >= 200 {
+                // A window that is still hidden is only placed: it shows
+                // with its first frame on screen (`popup::render_popup`).
+                let show = if IsWindowVisible(hwnd) != 0 { SWP_SHOWWINDOW } else { 0 };
                 if let Some((vx, vy, vw, vh)) = virtual_screen() {
                     SetWindowPos(
                         hwnd,
@@ -239,7 +240,7 @@ mod overlay {
                         vy,
                         vw,
                         vh,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        SWP_NOACTIVATE | show,
                     );
                 } else {
                     SetWindowPos(
@@ -249,7 +250,7 @@ mod overlay {
                         0,
                         0,
                         0,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                        SWP_NOACTIVATE | show | SWP_NOMOVE | SWP_NOSIZE,
                     );
                 }
                 LAST_TOP_ASSERT.store(now, Ordering::Relaxed);
@@ -1409,13 +1410,17 @@ pub fn popup_viewport_builder(
                 .with_clamp_size_to_monitor_size(false)
                 .with_position(pos)
                 .with_inner_size(size);
+            // The window is created hidden, so that its first frame (painted
+            // at the right size and place already) is on screen when it
+            // appears (`render_popup` shows it). On Windows this is also
+            // what lets `overlay` switch the animation Windows plays for a
+            // window that shows up off before the window first shows: set
+            // on a window that is already on screen, it comes too late.
+            builder = builder.with_visible(false);
             #[cfg(target_os = "linux")]
             {
-                // X11: the window is created unmapped, so that its first
-                // frame (painted at the right size and place already) is on
-                // screen when it appears (`render_popup` shows it), and no
-                // window manager manages it (see `overlay`).
-                builder = builder.with_override_redirect(true).with_visible(false);
+                // X11: no window manager manages the window (see `overlay`).
+                builder = builder.with_override_redirect(true);
             }
         }
         None if see_through_wayland() => {
@@ -2183,6 +2188,21 @@ mod tests {
 
         popup.dismiss(6_000);
         assert!(!popup.is_active());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn the_popup_window_is_created_hidden_at_its_place_on_windows() {
+        let builder = super::popup_viewport_builder(1.0, None);
+        // Hidden: `overlay` switches the window animation off before the
+        // window first shows, and `render_popup` shows it with its first
+        // frame on screen.
+        assert_eq!(builder.visible, Some(false));
+        assert_eq!(builder.decorations, Some(false));
+        // The popup spans the whole virtual screen.
+        let (pos, screen) = super::overlay::viewport_rect(1.0).unwrap();
+        assert_eq!(builder.position, Some(pos));
+        assert_eq!(builder.inner_size, Some(screen));
     }
 
     #[test]

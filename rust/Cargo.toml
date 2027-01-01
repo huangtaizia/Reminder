@@ -1,6 +1,6 @@
 [package]
 name = "reminder"
-version = "2.1.2"
+version = "2.1.3"
 description = "Reminder for Windows and Linux (Rust rewrite)"
 edition = "2021"
 authors = ["Hồ Việt Hoàng"]
