@@ -95,6 +95,15 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
         viewport = viewport.with_monitor(monitor);
     }
     let options = crate::native_options(viewport);
+    let started = Instant::now();
+    let hold = job.hold;
+    let gate = hold.then(|| Gate {
+        ready: ready_path(job_path),
+        go: go_path(job_path),
+        shown: shown_path(job_path),
+        deadline: started + Duration::from_millis(1500),
+        started,
+    });
     eframe::run_native(
         "Reminder",
         options,
@@ -109,6 +118,22 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 icons: Arc::new(IconSet::new(&cc.egui_ctx)),
                 card,
                 surface: wayland_shortcuts::surface_handles(cc),
+                watch: if hold {
+                    wayland_shortcuts::surface_handles(cc)
+                        .map(|(display, surface)| {
+                            // SAFETY: the handles are this window's Wayland
+                            // display and surface (`frame_watch` says more).
+                            unsafe {
+                                wayland_shortcuts::frame_watch(
+                                    display as *mut _,
+                                    surface as *mut _,
+                                )
+                            }
+                        })
+                        .flatten()
+                } else {
+                    None
+                },
                 shortcuts: None,
                 size_logged: false,
                 focus_state: None,
@@ -120,6 +145,9 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 logged_size: None,
                 frame_started: Instant::now(),
                 last_wait_ms: 0,
+                gate,
+                release: None,
+                shown_path: if card && hold { Some(shown_path(job_path)) } else { None },
                 span: span.map(|(size, _)| egui::Vec2::new(size[0], size[1])),
                 center: span.map(|(_, [x, y, w, h])| egui::pos2(x + w / 2.0, y + h / 2.0)),
             };
@@ -170,6 +198,34 @@ struct PopupWorker {
     /// one output.
     span: Option<egui::Vec2>,
     center: Option<egui::Pos2>,
+    /// While waiting for the main process to let this window show, so
+    /// that the windows on every output appear together; `None` after.
+    gate: Option<Gate>,
+    /// Set at the release; tells the main process when the window is shown.
+    release: Option<Release>,
+    /// Where the card's helper reports that its window is shown (`None`
+    /// for a helper that is not released, or only dims a monitor).
+    shown_path: Option<PathBuf>,
+    /// Tells when the compositor has shown a frame; `None` off Wayland.
+    watch: Option<wayland_shortcuts::FrameWatch>,
+}
+
+/// The files and the time limit of a helper waiting to show its window.
+struct Gate {
+    ready: PathBuf,
+    go: PathBuf,
+    shown: PathBuf,
+    started: Instant,
+    deadline: Instant,
+}
+
+/// What a released helper still has to report.
+struct Release {
+    shown: Option<PathBuf>,
+    at: Instant,
+    /// Whether a frame callback was asked for.
+    asked: bool,
+    reported: bool,
 }
 
 /// The window of the helper as the compositor shows it, for the log.
@@ -199,6 +255,8 @@ impl eframe::App for PopupWorker {
         let frame_ms = (self.frame_started.elapsed().as_millis() as i64 - self.last_wait_ms as i64)
             .max(0);
         self.frame_started = Instant::now();
+        let released_now = self.wait_for_release();
+        self.report_shown(released_now);
         let mut popup = self.popup.lock().unwrap_or_else(|e| e.into_inner());
         // Auto-dismiss first, so an expired popup is never painted.
         popup.tick(now_ms());
@@ -315,6 +373,103 @@ impl eframe::App for PopupWorker {
 }
 
 impl PopupWorker {
+    /// Waits in the first frame, with nothing drawn yet, until the main
+    /// process lets the helpers show (`release_when_ready`), so that the
+    /// windows on every output are mapped together: a window shows with its
+    /// first frame. The popup's display time starts with it; see below
+    /// for its intro.
+    fn wait_for_release(&mut self) -> bool {
+        let Some(gate) = &self.gate else {
+            return false;
+        };
+        let _ = std::fs::write(&gate.ready, b"ready");
+        while !gate.go.exists() && Instant::now() < gate.deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let waited = gate.started.elapsed().as_millis();
+        let released = gate.go.exists();
+        let _ = std::fs::remove_file(&gate.ready);
+        let _ = std::fs::remove_file(&gate.go);
+        self.release = Some(Release {
+            shown: Some(gate.shown.clone()),
+            at: Instant::now(),
+            asked: false,
+            reported: false,
+        });
+        self.gate = None;
+        crate::dlog!(
+            "Reminder: popup helper {}: {} after {waited} ms",
+            std::process::id(),
+            if released {
+                "shown together with the other monitors"
+            } else {
+                "shown without the release"
+            }
+        );
+        let now = now_ms();
+        if let Some(active) = self.popup.lock().unwrap_or_else(|e| e.into_inner()).active.as_mut() {
+            // The intro is over at the first frame: a monitor that goes
+            // black does so at once (the compositor paints that black),
+            // and a card that still faded in would look late next to it.
+            // Without the release the popup is on its own, and fades in.
+            active.start_at_ms = if released {
+                now - popup::FADE_IN_MS
+            } else {
+                now
+            };
+        }
+        released
+    }
+
+    /// After the release: tells the main process when the compositor has
+    /// shown this window's first frame (`report_shown` of the card's helper
+    /// lets the dimmed monitors show); written at once when that cannot be
+    /// told (not on Wayland).
+    fn report_shown(&mut self, released_now: bool) {
+        if released_now {
+            self.release = Some(Release {
+                shown: self.shown_path.take(),
+                at: Instant::now(),
+                asked: false,
+                reported: false,
+            });
+        }
+        let Some(release) = &mut self.release else {
+            return;
+        };
+        if release.reported {
+            return;
+        }
+        let told = match self.watch.as_mut() {
+            Some(watch) => {
+                if !release.asked {
+                    // Asked before the first frame after the release is
+                    // committed (it is drawn after this).
+                    release.asked = true;
+                    watch.watch_next();
+                    false
+                } else {
+                    watch.shown()
+                }
+            }
+            None => true,
+        };
+        if !told {
+            return;
+        }
+        release.reported = true;
+        let ms = release.at.elapsed().as_millis();
+        crate::dlog!(
+            "Reminder: popup helper {}: window {} {} ms after its release",
+            std::process::id(),
+            if self.watch.is_none() { "drawn" } else { "shown by the compositor" },
+            ms
+        );
+        if let Some(path) = &release.shown {
+            let _ = std::fs::write(path, b"shown");
+        }
+    }
+
     /// Asks again for a borderless window covering this helper's output while
     /// the window does not cover it: fullscreen, or on a compositor that
     /// paints black under a fullscreen window, that size.
@@ -426,6 +581,83 @@ type SpawnWorker = Box<dyn FnMut(&ActivePopup, i64, usize, bool) -> io::Result<W
 /// it starts the helpers.
 static SPAN: Mutex<Option<Span>> = Mutex::new(None);
 
+/// Whether the helpers started next wait for the release that shows them
+/// all at once (set by `PopupHost::sync`; there is nothing to line up
+/// with a single helper).
+static HOLD: AtomicBool = AtomicBool::new(false);
+
+/// How long the main process waits for every helper to be ready before it
+/// lets the popup show (a helper that is not ready by then shows late).
+const RELEASE_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// The file a helper writes once its window is ready to draw, and the one
+/// the main process writes to let it show.
+fn ready_path(job: &Path) -> PathBuf {
+    side_path(job, ".ready")
+}
+
+fn go_path(job: &Path) -> PathBuf {
+    side_path(job, ".go")
+}
+
+/// The file the card's helper writes once the compositor has shown its
+/// first frame (or at once when it cannot tell), after which the helpers
+/// that only dim a monitor are let show.
+fn shown_path(job: &Path) -> PathBuf {
+    side_path(job, ".shown")
+}
+
+/// How long the card's window may take to be shown after its release
+/// before the other monitors are dimmed anyway.
+const SHOWN_TIMEOUT: Duration = Duration::from_millis(300);
+
+fn side_path(job: &Path, suffix: &str) -> PathBuf {
+    let mut text: OsString = job.as_os_str().to_owned();
+    text.push(suffix);
+    PathBuf::from(text)
+}
+
+/// Shows the helpers of a popup together: the card's window once every
+/// helper is ready (or `deadline` has passed), then the ones that only dim
+/// a monitor once the compositor has shown the card (`SHOWN_TIMEOUT` at
+/// most): GNOME shows a plain window later than a fullscreen one, so the
+/// monitors would go black before the card came up.
+fn release_when_ready(jobs: Vec<(PathBuf, bool)>, deadline: Instant) {
+    fn with_card(jobs: &[(PathBuf, bool)], card: bool) -> impl Iterator<Item = &PathBuf> {
+        jobs.iter().filter(move |(_, is_card)| *is_card == card).map(|(job, _)| job)
+    }
+    let started = Instant::now();
+    while Instant::now() < deadline && jobs.iter().any(|(job, _)| !ready_path(job).exists()) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let waited = started.elapsed().as_millis();
+    let ready = jobs.iter().filter(|(job, _)| ready_path(job).exists()).count();
+    for job in with_card(&jobs, true) {
+        let _ = std::fs::write(go_path(job), b"go");
+    }
+    let mut card_shown = None;
+    if jobs.iter().any(|(_, card)| !card) {
+        let until = Instant::now() + SHOWN_TIMEOUT;
+        while Instant::now() < until
+            && !with_card(&jobs, true).any(|job| shown_path(job).exists())
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        card_shown = Some(started.elapsed().as_millis());
+        for job in with_card(&jobs, false) {
+            let _ = std::fs::write(go_path(job), b"go");
+        }
+    }
+    for job in with_card(&jobs, true) {
+        let _ = std::fs::remove_file(shown_path(job));
+    }
+    crate::dlog!(
+        "Reminder: popup helpers released: card after {waited} ms ({ready} of {} ready), other monitors {} ms later",
+        jobs.len(),
+        card_shown.map_or_else(|| 0, |ms| ms - waited)
+    );
+}
+
 /// The monitors a popup has to cover: how many outputs the compositor has,
 /// and the primary one's index among them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -509,6 +741,10 @@ pub struct PopupHost {
     failed: Vec<String>,
     spawn: SpawnWorker,
     monitor: PrimaryMonitor,
+    /// Whether the helpers are real processes: then they wait for the
+    /// release that shows them together (the spawners of the tests start
+    /// none).
+    synced: bool,
 }
 
 impl Default for PopupHost {
@@ -519,7 +755,9 @@ impl Default for PopupHost {
 
 impl PopupHost {
     pub fn new() -> Self {
-        Self::with_spawner(Box::new(spawn_worker))
+        let mut host = Self::with_spawner(Box::new(spawn_worker));
+        host.synced = true;
+        host
     }
 
     fn with_spawner(spawn: SpawnWorker) -> Self {
@@ -528,6 +766,7 @@ impl PopupHost {
             failed: Vec::new(),
             spawn,
             monitor: PrimaryMonitor::default(),
+            synced: false,
         };
         // The first popup should not have to wait for the probe.
         host.monitor.layout();
@@ -621,7 +860,11 @@ impl PopupHost {
                 .map(|monitor| (monitor, monitor == layout.primary))
                 .collect()
         };
+        let held = self.synced
+            && order.len() > 1
+            && std::env::var_os("REMINDER_NO_SYNC").is_none();
         for (monitor, card) in order {
+            HOLD.store(held, Ordering::Release);
             match (self.spawn)(active, now, monitor, card) {
                 Ok(worker) => spawned.push(worker),
                 Err(err) => {
@@ -641,6 +884,21 @@ impl PopupHost {
             self.failed.push(active_id);
         } else {
             self.workers = spawned;
+            if held {
+                let jobs: Vec<(PathBuf, bool)> = self
+                    .workers
+                    .iter()
+                    .map(|worker| (worker.job_path.clone(), worker.card))
+                    .collect();
+                let spawned = std::thread::Builder::new()
+                    .name("popup-release".to_string())
+                    .spawn(move || release_when_ready(jobs, Instant::now() + RELEASE_TIMEOUT));
+                if spawned.is_err() {
+                    for worker in &self.workers {
+                        let _ = std::fs::write(go_path(&worker.job_path), b"go");
+                    }
+                }
+            }
         }
     }
 
@@ -679,6 +937,9 @@ fn stop_child(worker: &mut Worker) {
     let _ = worker.child.wait();
     if !worker.job_path.as_os_str().is_empty() {
         let _ = std::fs::remove_file(&worker.job_path);
+        let _ = std::fs::remove_file(ready_path(&worker.job_path));
+        let _ = std::fs::remove_file(go_path(&worker.job_path));
+        let _ = std::fs::remove_file(shown_path(&worker.job_path));
     }
 }
 
@@ -693,6 +954,7 @@ fn spawn_worker(active: &ActivePopup, now: i64, monitor: usize, card: bool) -> i
     })?;
     let job_path = job_file_path();
     let mut job = PopupJob::new(active, now, monitor, card);
+    job.hold = HOLD.load(Ordering::Acquire);
     // One window over every output instead (see `PopupHost::sync`): the
     // card is drawn on the primary output.
     if card {
@@ -1072,6 +1334,7 @@ mod wayland_shortcuts {
         HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
     };
     use wayland_client::backend::{Backend, ObjectId};
+    use wayland_client::protocol::wl_callback::{self, WlCallback};
     use wayland_client::protocol::wl_registry::{self, WlRegistry};
     use wayland_client::protocol::wl_seat::{self, WlSeat};
     use wayland_client::protocol::wl_surface::WlSurface;
@@ -1348,6 +1611,82 @@ mod wayland_shortcuts {
             manager,
             seats,
             inhibitors,
+        })
+    }
+
+    /// Tells when the compositor has shown a frame of the window (the
+    /// `done` event of a `wl_callback` asked for before that frame was
+    /// committed).
+    pub struct FrameWatch {
+        conn: Connection,
+        surface: WlSurface,
+        queue: EventQueue<Frame>,
+        _callback: Option<WlCallback>,
+        frame: Frame,
+    }
+
+    #[derive(Default)]
+    struct Frame {
+        done: bool,
+    }
+
+    impl Dispatch<WlCallback, ()> for Frame {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state.done = true;
+            }
+        }
+    }
+
+    impl FrameWatch {
+        /// Asks about the frame committed next; `None` when the request
+        /// could not be sent.
+        pub fn watch_next(&mut self) -> Option<Instant> {
+            self.frame.done = false;
+            let _ = self._callback.take();
+            let surface = self.surface.clone();
+            let handle = self.queue.handle();
+            let callback = surface.frame(&handle, ());
+            self._callback = Some(callback);
+            self.conn.flush().ok()?;
+            Some(Instant::now())
+        }
+
+        /// Whether the compositor showed the frame `watch_next` asked
+        /// about; polls the event without reading the socket.
+        pub fn shown(&mut self) -> bool {
+            let _ = self.queue.dispatch_pending(&mut self.frame);
+            self.frame.done
+        }
+    }
+
+    /// A frame watch on the helper's window; `None` off Wayland.
+    ///
+    /// # Safety
+    /// `display_ptr` and `surface_ptr` must be the live Wayland display
+    /// and `wl_surface` of the helper's window (from `surface_handles`).
+    pub unsafe fn frame_watch(
+        display_ptr: *mut std::ffi::c_void,
+        surface_ptr: *mut std::ffi::c_void,
+    ) -> Option<FrameWatch> {
+        let backend = Backend::from_foreign_display(display_ptr.cast());
+        let conn = Connection::from_backend(backend);
+        let surface_id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), surface_ptr.cast()) }.ok()?;
+        let surface = WlSurface::from_id(&conn, surface_id).ok()?;
+        Some(FrameWatch {
+            queue: conn.new_event_queue::<Frame>(),
+            _callback: None,
+            frame: Frame::default(),
+            conn,
+            surface,
         })
     }
 }

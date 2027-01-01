@@ -1272,6 +1272,9 @@ impl PopupState {
     }
 }
 
+/// How long the popup takes to fade in (backdrop and card).
+pub(crate) const FADE_IN_MS: i64 = 180;
+
 fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
@@ -1561,6 +1564,10 @@ pub struct PopupJob {
     pub monitor: usize,
     #[serde(default = "default_card")]
     pub card: bool,
+    /// Whether the helper waits for the main process to let it show its
+    /// window, so that the windows on every output appear together.
+    #[serde(default)]
+    pub hold: bool,
     /// The size of a window covering every output and the centre of the
     /// primary output in it (`None`: a window on one output).
     #[serde(default)]
@@ -1592,6 +1599,7 @@ impl PopupJob {
             display_ms: active.display_ms - elapsed,
             monitor,
             card,
+            hold: false,
             span: None,
         }
     }
@@ -1654,7 +1662,7 @@ pub(crate) fn draw_popup(
         return false;
     };
     let elapsed = (now - active.start_at_ms).max(0);
-    let fade = ((elapsed as f32) / 180.0).clamp(0.0, 1.0);
+    let fade = ((elapsed as f32) / FADE_IN_MS as f32).clamp(0.0, 1.0);
     let fade = ease_out(fade);
 
     // Backdrop
