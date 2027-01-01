@@ -252,6 +252,18 @@ Lỗi báo trên Ubuntu (GNOME Wayland): (1) khi popup hiện, Alt+Tab vẫn chu
 
 **Chưa kiểm chứng (vẫn cần desktop Linux thật)**: GNOME/Mutter thật — hộp thoại “Allow inhibiting shortcuts”, PermissionStore nhớ theo `.desktop`, Alt+Tab/Super thật bị chặn, focus-stealing prevention khi mở helper, click trên màn phụ thật, dò primary qua D-Bus Mutter, dock mất icon/dấu chấm thật, tray GNOME cần extension AppIndicator; KWin/Sway/Hyprland thật; HiDPI/DPI hỗn hợp; tray host thật trên mọi desktop; popup Windows trên desktop thật (nhánh Windows giữ nguyên, chỉ build + unit test).
 
+## Sửa lỗi báo từ Ubuntu — đợt 3 (popup thành ô đen nhỏ, máy treo)
+
+Báo lỗi: bấm “Xem trước” hoặc reminder bắn ra thì chỉ có một ô đen nhỏ, máy treo luôn. Log chẩn đoán từ máy người dùng (máy ảo, một màn `Virtual-1` 2560×1440, Wayland): helper tạo cửa sổ **800×600 pt** (không fullscreen), focus được cho, inhibitor xin nhưng `active on 0 of 1`.
+
+1. **Log chẩn đoán (`src/diag.rs`).** Service và helper do tiến trình khác sinh ra (autostart, service) nên stderr thường mất; các dòng `Reminder: …` về popup/monitor/service giờ ghi thêm vào `~/.config/Reminder/diagnostic.log` (macro `dlog!`, giới hạn 256 KB rồi ghi lại từ đầu). Helper ghi thêm kích thước cửa sổ, tỉ lệ, trạng thái focus.
+2. **Fullscreen lúc tạo bị Mutter bỏ qua.** Cửa sổ helper được tạo với fullscreen sẵn (cách egui-winit nhắm đúng output); Mutter bỏ qua yêu cầu đặt trước khi toplevel được map và giữ kích thước mặc định (wlroots thì áp dụng). Sửa: mỗi frame, sau khi cửa sổ đã hiện ≥400 ms, nếu `content_rect` không phủ ≥98 % `monitor_size` thì gửi `ViewportCommand::SetMonitor(index)` (fullscreen borderless trên output của job), lặp mỗi 500 ms tối đa 6 lần; log “fullscreen asked for again” và “window now covers the monitor”. Kiểm trên sway headless: helper thẻ ở frame đầu 800×600, sau lệnh lặp thì phủ 1280×720; Alt+Tab/Esc vẫn như trước.
+3. **Treo máy trên máy không có GPU.** Với render phần mềm, vẽ lại toàn màn 30 fps làm cả máy chậm/như treo. Helper đo thời gian vẽ+trình chiếu thực của frame trước (khoảng cách giữa hai frame trừ thời gian chờ đã xin); trên `SLOW_FRAME_MS` = 60 ms thì frame kế đến sau `2 ×` thời gian frame (120–400 ms), tức renderer chậm vẫn dưới ~50 % năng lực. Máy đủ nhanh giữ 30 fps.
+
+**Đã kiểm headless (WSL2)**: `cargo test` 61/61 Linux, 43/43 Windows, build 0 warning; `swaytest2.sh`, `svcpop.sh`, `svcprev.sh` (preview qua socket của service: helper hiện, focus, inhibitor active, Esc đóng), `debcheck.sh` 28/28 với gói mới.
+
+**Chưa kiểm chứng**: máy ảo/GNOME thật của người dùng — ô đen có còn không sau khi fullscreen được áp dụng, máy còn treo không (nếu vẫn treo khi inhibitor đang chờ GNOME chấp nhận, nghi hộp thoại xin phép “Allow inhibiting shortcuts” đang mở), hiệu ứng nhịp vẽ thích ứng trên máy thật.
+
 ---
 
 **Rủi ro chính**

@@ -1412,6 +1412,23 @@ pub(crate) fn popup_frame_setup(cctx: &Context) -> bool {
     unshown
 }
 
+/// Above this, a frame took long enough that the renderer (a virtual
+/// machine without 3D acceleration, a software rasterizer) should not be
+/// asked for the next one right away (see `slow_down_repaint`).
+/// capacity instead of painting back to back.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const SLOW_FRAME_MS: i64 = 60;
+
+/// Asks for the next popup frame after a slow one and returns the wait: about
+/// twice the time the frame took, so a slow renderer stays below half of its
+/// capacity instead of painting back to back.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn slow_down_repaint(cctx: &Context, frame_ms: i64) -> Duration {
+    let wait = Duration::from_millis((frame_ms * 2).clamp(SLOW_FRAME_MS * 2, 400) as u64);
+    cctx.request_repaint_after(wait);
+    wait
+}
+
 /// Asks for the next popup frame (see `repaint_delay`).
 pub(crate) fn request_popup_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: i64) {
     match repaint_delay(elapsed_ms, remain_ms) {
@@ -1424,12 +1441,15 @@ pub(crate) fn request_popup_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: 
 /// another monitor: the popup's fade-in while it plays, then one wake-up
 /// when the display time ends (there is no card or progress bar to animate).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn request_dim_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: i64) {
+pub(crate) fn request_dim_repaint(cctx: &Context, elapsed_ms: i64, remain_ms: i64) -> u64 {
     const FADE_MS: i64 = 450;
     if elapsed_ms < FADE_MS {
         cctx.request_repaint();
+        0
     } else {
-        cctx.request_repaint_after(Duration::from_millis(remain_ms.max(0) as u64));
+        let wait = remain_ms.max(0) as u64;
+        cctx.request_repaint_after(Duration::from_millis(wait));
+        wait
     }
 }
 

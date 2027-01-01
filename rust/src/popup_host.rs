@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use zbus::zvariant::{Array, OwnedStructure, Structure};
@@ -92,6 +92,11 @@ pub fn run_worker(job_path: &Path) -> eframe::Result {
                 shortcuts: None,
                 size_logged: false,
                 focus_state: None,
+                monitor,
+                fullscreen_tries: 0,
+                fullscreen_next_ms: 0,
+                frame_started: Instant::now(),
+                last_wait_ms: 0,
             };
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
@@ -116,6 +121,16 @@ struct PopupWorker {
     /// keyboard focus state reported.
     size_logged: bool,
     focus_state: Option<bool>,
+    /// The output this helper's window has to cover, and how often a
+    /// fullscreen request has been repeated because the compositor ignored
+    /// the one made at window creation.
+    monitor: usize,
+    fullscreen_tries: u8,
+    fullscreen_next_ms: i64,
+    /// Start of the previous frame and the wait asked for before it, to
+    /// measure how long frames take.
+    frame_started: Instant,
+    last_wait_ms: u64,
 }
 
 /// The window of the helper as the compositor shows it, for the log.
@@ -137,6 +152,11 @@ impl eframe::App for PopupWorker {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Time the previous frame took to paint and present, without the
+        // wait that was asked for before it (see `SLOW_FRAME_MS`).
+        let frame_ms = (self.frame_started.elapsed().as_millis() as i64 - self.last_wait_ms as i64)
+            .max(0);
+        self.frame_started = Instant::now();
         let mut popup = self.popup.lock().unwrap_or_else(|e| e.into_inner());
         // Auto-dismiss first, so an expired popup is never painted.
         popup.tick(now_ms());
@@ -161,6 +181,8 @@ impl eframe::App for PopupWorker {
                     self.card,
                     log_window(&ctx)
                 );
+                // Give the compositor time to size the window itself.
+                self.fullscreen_next_ms = now_ms() + 400;
             }
         }
         let focused = ctx.input(|i| i.focused);
@@ -202,23 +224,75 @@ impl eframe::App for PopupWorker {
         if let Some(active) = popup.active.as_ref() {
             // Keep the countdown/clock/animations updating, at the rate they
             // need (a repaint on every frame kept a CPU core busy).
+            // A slow renderer (a virtual machine without 3D acceleration, a
+            // software rasterizer) must not be asked for frames back to
+            // back: the popup then waits about twice a frame's own time.
             let now = now_ms();
             let elapsed = (now - active.start_at_ms).max(0);
             let remain = (active.display_ms - active.elapsed_ms(now)).max(0);
-            if self.card {
+            let mut wait_ms = 0;
+            if frame_ms > popup::SLOW_FRAME_MS {
+                wait_ms = popup::slow_down_repaint(&ctx, frame_ms).as_millis() as u64;
+            } else if self.card {
                 popup::request_popup_repaint(&ctx, elapsed, remain);
             } else {
                 // A dimmed monitor only has the fade-in and the end of the
                 // display time, so it does not need the card's frame rate.
-                popup::request_dim_repaint(&ctx, elapsed, remain);
+                wait_ms = popup::request_dim_repaint(&ctx, elapsed, remain);
             }
+            self.last_wait_ms = wait_ms;
         } else {
             close_window(&ctx);
         }
+        drop(popup);
+        // Mutter (GNOME) ignores a fullscreen request made before the window
+        // is mapped and shows the window at its default size instead; the
+        // request is repeated once the window is on screen.
+        self.enforce_fullscreen(&ctx);
     }
 
     fn on_exit(&mut self) {
         popup::unlock_cursor();
+    }
+}
+
+impl PopupWorker {
+    /// Asks again for a borderless fullscreen window on this helper's output
+    /// while the window does not cover it.
+    fn enforce_fullscreen(&mut self, ctx: &egui::Context) {
+        const MAX_TRIES: u8 = 6;
+        if self.fullscreen_tries >= MAX_TRIES || now_ms() < self.fullscreen_next_ms {
+            return;
+        }
+        let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
+            return;
+        };
+        let rect = ctx.content_rect();
+        if rect.width() >= monitor.x * 0.98 && rect.height() >= monitor.y * 0.98 {
+            if self.fullscreen_tries > 0 {
+                self.fullscreen_tries = MAX_TRIES;
+                crate::dlog!(
+                    "Reminder: popup helper {}: window now covers the monitor ({}x{} pt)",
+                    std::process::id(),
+                    rect.width(),
+                    rect.height()
+                );
+            }
+            return;
+        }
+        self.fullscreen_tries += 1;
+        self.fullscreen_next_ms = now_ms() + 500;
+        crate::dlog!(
+            "Reminder: popup helper {}: window {}x{} pt does not cover the {}x{} pt monitor; fullscreen asked for again (try {}/{})",
+            std::process::id(),
+            rect.width(),
+            rect.height(),
+            monitor.x,
+            monitor.y,
+            self.fullscreen_tries,
+            MAX_TRIES
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetMonitor(self.monitor));
     }
 }
 
