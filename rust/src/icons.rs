@@ -1,4 +1,4 @@
-use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions};
+﻿use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -39,18 +39,18 @@ pub struct ReminderIconDef {
 }
 
 pub const ICONS: &[ReminderIconDef] = &[
-    ReminderIconDef { id: "water", label: "Uống nước", svg: WATER_SVG },
-    ReminderIconDef { id: "run", label: "Vận động", svg: RUN_SVG },
-    ReminderIconDef { id: "email", label: "Gửi email", svg: EMAIL_SVG },
-    ReminderIconDef { id: "coffee", label: "Uống cafe", svg: COFFEE_SVG },
-    ReminderIconDef { id: "rest", label: "Nghỉ ngơi", svg: REST_SVG },
-    ReminderIconDef { id: "charge", label: "Nhắc khéo", svg: CHARGE_SVG },
-    ReminderIconDef { id: "eyes", label: "Nghỉ mắt", svg: EYES_SVG },
-    ReminderIconDef { id: "food", label: "Ăn uống", svg: FOOD_SVG },
-    ReminderIconDef { id: "stretch", label: "Giải trí", svg: STRETCH_SVG },
-    ReminderIconDef { id: "bike", label: "Đạp xe", svg: BIKE_SVG },
-    ReminderIconDef { id: "meditate", label: "Thiền", svg: MEDITATE_SVG },
-    ReminderIconDef { id: "folder", label: "Tài liệu", svg: FOLDER_SVG },
+    ReminderIconDef { id: "water", label: "Uá»‘ng nÆ°á»›c", svg: WATER_SVG },
+    ReminderIconDef { id: "run", label: "Váº­n Ä‘á»™ng", svg: RUN_SVG },
+    ReminderIconDef { id: "email", label: "Gá»­i email", svg: EMAIL_SVG },
+    ReminderIconDef { id: "coffee", label: "Uá»‘ng cafe", svg: COFFEE_SVG },
+    ReminderIconDef { id: "rest", label: "Nghá»‰ ngÆ¡i", svg: REST_SVG },
+    ReminderIconDef { id: "charge", label: "Nháº¯c khÃ©o", svg: CHARGE_SVG },
+    ReminderIconDef { id: "eyes", label: "Nghá»‰ máº¯t", svg: EYES_SVG },
+    ReminderIconDef { id: "food", label: "Ä‚n uá»‘ng", svg: FOOD_SVG },
+    ReminderIconDef { id: "stretch", label: "Giáº£i trÃ­", svg: STRETCH_SVG },
+    ReminderIconDef { id: "bike", label: "Äáº¡p xe", svg: BIKE_SVG },
+    ReminderIconDef { id: "meditate", label: "Thiá»n", svg: MEDITATE_SVG },
+    ReminderIconDef { id: "folder", label: "TÃ i liá»‡u", svg: FOLDER_SVG },
 ];
 
 const EXTRA_ICONS: &[(&str, &str)] = &[
@@ -77,18 +77,18 @@ pub fn resolve_icon_id(icon_value: &str) -> Option<&'static str> {
         return Some(found.id);
     }
     let mapped = match icon_value {
-        "💧" | "💉" => "water",
-        "🏃" => "run",
-        "✉️" | "✉" => "email",
-        "☕" => "coffee",
-        "🧘" | "🌙" => "rest",
-        "⚡" | "📋" | "📝" => "charge",
-        "👀" => "eyes",
-        "🍎" => "food",
-        "🚲" => "bike",
-        "🌈" => "meditate",
-        "🎮" => "stretch",
-        "📁" | "🎥" => "folder",
+        "ðŸ’§" | "ðŸ’‰" => "water",
+        "ðŸƒ" => "run",
+        "âœ‰ï¸" | "âœ‰" => "email",
+        "â˜•" => "coffee",
+        "ðŸ§˜" | "ðŸŒ™" => "rest",
+        "âš¡" | "ðŸ“‹" | "ðŸ“" => "charge",
+        "ðŸ‘€" => "eyes",
+        "ðŸŽ" => "food",
+        "ðŸš²" => "bike",
+        "ðŸŒˆ" => "meditate",
+        "ðŸŽ®" => "stretch",
+        "ðŸ“" | "ðŸŽ¥" => "folder",
         _ => return None,
     };
     Some(mapped)
@@ -112,8 +112,44 @@ fn empty_texture(ctx: &Context, name: &str) -> TextureHandle {
     )
 }
 
-/// The brand logo (`assets/icon.png`) resampled to `pixels` × `pixels`:
-/// in one step from the original, on premultiplied floating-point colors.
+#[cfg(test)]
+mod tests {
+    use super::logo_pixels;
+
+    #[test]
+    fn the_resampled_logo_keeps_its_colors_and_its_transparent_margin() {
+        fn at(px: &[u8], x: usize, y: usize) -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        }
+        for (name, straight) in [("premul", false), ("straight", true)] {
+            let px = logo_pixels(64, straight).unwrap();
+            assert_eq!(px.len(), 64 * 64 * 4);
+            // The corner lies outside the rounded logo.
+            assert!(at(&px, 0, 0)[3] == 0, "{:?}", at(&px, 0, 0));
+            // The centre is opaque (the calendar sheet).
+            assert_eq!(at(&px, 32, 32)[3], 255, "{:?}", at(&px, 32, 32));
+            // The logo is mostly blue and purple, not white: many pixels
+            // with more blue than red, and a fully opaque one among them.
+            let blue = px
+                .chunks_exact(4)
+                .filter(|c| c[3] == 255 && u16::from(c[2]) > u16::from(c[0]) + 100)
+                .count();
+            assert!(blue > 1500, "{name}: {blue} blue pixels");
+            let _ = image::save_buffer(
+                format!("target/logo64-{name}.png"),
+                &px,
+                64,
+                64,
+                image::ExtendedColorType::Rgba8,
+            );
+        }
+    }
+}
+
+/// The brand logo (`assets/icon.png`) resampled to `pixels` Ã— `pixels`:
+/// in one step from the original, on premultiplied floating-point colors
+/// (the mean of the source pixels under each one).
 /// Resampled as plain bytes, the edge between the logo and its transparent
 /// margin takes a dark fringe from the color of the transparent pixels;
 /// drawn from a texture of another size, the GPU resamples the logo
@@ -125,26 +161,56 @@ pub fn logo_pixels(pixels: u32, straight_alpha: bool) -> Option<Vec<u8>> {
     let premultiplied = image::Rgba32FImage::from_fn(w, h, |x, y| {
         let px = source.get_pixel(x, y).0;
         let a = f32::from(px[3]) / 255.0;
-        image::Rgba([f32::from(px[0]) * a, f32::from(px[1]) * a, f32::from(px[2]) * a, a])
+        image::Rgba([f32::from(px[0]) / 255.0 * a, f32::from(px[1]) / 255.0 * a, f32::from(px[2]) / 255.0 * a, a])
     });
-    let resized = image::imageops::resize(
-        &premultiplied,
-        pixels,
-        pixels,
-        image::imageops::FilterType::Lanczos3,
-    );
     let byte = |c: f32| (c * 255.0).round().clamp(0.0, 255.0) as u8;
-    Some(resized.into_raw().chunks_exact(4).flat_map(|px| {
-        let a = (px[3] * 255.0).round().clamp(0.0, 255.0);
-        if straight_alpha && a > 0.0 {
-            [byte(px[0] * 255.0 / a), byte(px[1] * 255.0 / a), byte(px[2] * 255.0 / a), a as u8]
-        } else {
-            [byte(px[0]), byte(px[1]), byte(px[2]), a as u8]
-        }
-    }).collect())
+    Some(averaged(&premultiplied, pixels)
+        .iter()
+        .flat_map(|px| {
+            let a = byte(px[3]);
+            if straight_alpha && a > 0 {
+                [byte(px[0] / px[3]), byte(px[1] / px[3]), byte(px[2] / px[3]), a]
+            } else {
+                [byte(px[0]), byte(px[1]), byte(px[2]), a]
+            }
+        })
+        .collect())
 }
 
-/// The brand logo as a texture of exactly the `pixels` × `pixels` it is
+/// The original image at `pixels` × `pixels`: each pixel is the average
+/// (the premultiplied colors, in f32) of the source pixels over it.
+fn averaged(premultiplied: &image::Rgba32FImage, pixels: u32) -> Vec<[f32; 4]> {
+    let (w, h) = (premultiplied.width() as usize, premultiplied.height() as usize);
+    let n = pixels as usize;
+    let buckets = |len: usize| (0..n).map(move |i| i * len / n..((i + 1) * len / n).max(i * len / n + 1));
+    let mean = |xs: std::ops::Range<usize>, get: &mut dyn FnMut(usize) -> [f32; 4]| -> [f32; 4] {
+        let mut sum = [0.0_f32; 4];
+        for x in xs.clone() {
+            let px = get(x);
+            for k in 0..4 {
+                sum[k] += px[k];
+            }
+        }
+        let inv = 1.0 / xs.len() as f32;
+        sum.map(|c| c * inv)
+    };
+    // Rows, then columns: every source pixel counts the same.
+    let mut rows: Vec<[f32; 4]> = Vec::with_capacity(h * n);
+    for y in 0..h {
+        for xs in buckets(w) {
+            rows.push(mean(xs, &mut |x| premultiplied.get_pixel(x as u32, y as u32).0));
+        }
+    }
+    let mut out = Vec::with_capacity(n * n);
+    for ys in buckets(h) {
+        for ox in 0..n {
+            out.push(mean(ys.clone(), &mut |y| rows[y * n + ox]));
+        }
+    }
+    out
+}
+
+/// The brand logo as a texture of exactly the `pixels` Ã— `pixels` it is
 /// drawn at.
 fn logo_texture(ctx: &Context, pixels: usize) -> Option<TextureHandle> {
     let rgba = logo_pixels(pixels as u32, false)?;
